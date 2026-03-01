@@ -52,11 +52,11 @@ fn compile_cuda_shader() {
     let shader_src = "src/shaders/vanity.cu";
 
     println!("cargo:rerun-if-changed={}", shader_src);
+    println!("cargo:rerun-if-env-changed=CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=CUDA_BATCH_SIZE");
 
-    // Default to compute_70 (Volta/V100) — forward-compatible with all newer GPUs.
-    // The CUDA driver JIT-compiles PTX to native code at load time.
-    // Override with CUDA_ARCH env var to target a specific architecture.
     let cuda_arch = env::var("CUDA_ARCH").unwrap_or_else(|_| "compute_70".to_string());
+    let batch_size = env::var("CUDA_BATCH_SIZE").unwrap_or_else(|_| "16".to_string());
 
     let ptx_path = format!("{}/vanity.ptx", out_dir);
 
@@ -69,6 +69,7 @@ fn compile_cuda_shader() {
             "-O3",
             &format!("--gpu-architecture={}", cuda_arch),
             "--restrict",
+            &format!("-DBATCH_SIZE={}", batch_size),
         ])
         .status()
         .expect("Failed to run nvcc. Is CUDA toolkit installed?");

@@ -1,6 +1,6 @@
 use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -10,12 +10,13 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 
 use super::{
-    build_prefix_configs, format_eta, save_keypair, verify_and_extract, GePrecomp, KernelParams,
-    PrefixConfig, VanityResult,
+    build_prefix_configs, format_eta, save_keypair, verify_and_identify, GePrecomp, KernelParams,
+    PrefixConfig, PrefixEntry, VanityResult,
 };
 use crate::fe_arith;
 use crate::precomp_data;
 
+// PTX compiled at build time by nvcc (see build.rs). CUDA_BATCH_SIZE env var controls BATCH_SIZE.
 const PTX_SRC: &str = include_str!(concat!(env!("OUT_DIR"), "/vanity.ptx"));
 
 // ---------------------------------------------------------------------------
@@ -24,10 +25,13 @@ const PTX_SRC: &str = include_str!(concat!(env!("OUT_DIR"), "/vanity.ptx"));
 
 struct SharedHostData {
     prefix_configs: Vec<PrefixConfig>,
+    prefix_entries: Vec<PrefixEntry>,
+    merged_reject_len: u32,
+    merged_reject_min: [u8; 8],
+    merged_reject_max: [u8; 8],
     precomp_bytes: Vec<u8>,
     bi_bytes: Vec<u8>,
     suffix_host: Vec<u8>,
-    prefix_buf_size: usize,
 }
 
 fn prepare_shared_data(
@@ -39,6 +43,8 @@ fn prepare_shared_data(
     // Prefix configs
     let prefix_configs = build_prefix_configs(prefixes, no_filter, compute_byte_range);
 
+    // Build PrefixEntry array for the GPU kernel
+    let mut prefix_entries: Vec<PrefixEntry> = Vec::with_capacity(prefix_configs.len());
     for pc in &prefix_configs {
         if pc.reject_len > 0 {
             eprintln!(
@@ -48,6 +54,49 @@ fn prepare_shared_data(
                 pc.reject_max[0], pc.reject_max[1], pc.reject_max[2], pc.reject_max[3]
             );
         }
+        let mut chars = [0u8; 12];
+        let prefix_bytes = pc.prefix.as_bytes();
+        let copy_len = prefix_bytes.len().min(11);
+        chars[..copy_len].copy_from_slice(&prefix_bytes[..copy_len]);
+        prefix_entries.push(PrefixEntry {
+            len: pc.prefix.len() as u32,
+            reject_len: pc.reject_len,
+            reject_min: pc.reject_min,
+            reject_max: pc.reject_max,
+            chars,
+        });
+    }
+
+    // Compute merged byte-range pre-filter (union: min of all mins, max of all maxes)
+    let (merged_reject_len, merged_reject_min, merged_reject_max) = {
+        let active: Vec<_> = prefix_configs.iter().filter(|pc| pc.reject_len > 0).collect();
+        if active.is_empty() {
+            (0u32, [0u8; 8], [0xFFu8; 8])
+        } else {
+            // Find common prefix length (min of all reject_lens)
+            let min_len = active.iter().map(|pc| pc.reject_len).min().unwrap();
+            // Merged min = min of all reject_mins (lexicographic)
+            let mut merged_min = active[0].reject_min;
+            let mut merged_max = active[0].reject_max;
+            for pc in &active[1..] {
+                if pc.reject_min[..min_len as usize] < merged_min[..min_len as usize] {
+                    merged_min = pc.reject_min;
+                }
+                if pc.reject_max[..min_len as usize] > merged_max[..min_len as usize] {
+                    merged_max = pc.reject_max;
+                }
+            }
+            (min_len, merged_min, merged_max)
+        }
+    };
+
+    if merged_reject_len > 0 {
+        eprintln!(
+            "Merged byte-range pre-filter: {} bytes, min={:02x}{:02x}{:02x}{:02x}.. max={:02x}{:02x}{:02x}{:02x}..",
+            merged_reject_len,
+            merged_reject_min[0], merged_reject_min[1], merged_reject_min[2], merged_reject_min[3],
+            merged_reject_max[0], merged_reject_max[1], merged_reject_max[2], merged_reject_max[3]
+        );
     }
 
     // Precomp table
@@ -85,16 +134,15 @@ fn prepare_shared_data(
     let mut suffix_host = suffix.as_bytes().to_vec();
     suffix_host.push(0);
 
-    // Prefix buffer size
-    let max_prefix_len = prefixes.iter().map(|p| p.len()).max().unwrap_or(0);
-    let prefix_buf_size = std::cmp::max(max_prefix_len + 1, 45);
-
     SharedHostData {
         prefix_configs,
+        prefix_entries,
+        merged_reject_len,
+        merged_reject_min,
+        merged_reject_max,
         precomp_bytes,
         bi_bytes,
         suffix_host,
-        prefix_buf_size,
     }
 }
 
@@ -120,14 +168,14 @@ struct GpuState {
     stream: Arc<CudaStream>,
     kernel: CudaFunction,
     seed_bufs: [CudaSlice<u8>; 2],
-    prefix_buf: CudaSlice<u8>,
+    prefixes_buf: CudaSlice<u8>,
     suffix_buf: CudaSlice<u8>,
     result_bufs: [CudaSlice<u8>; 2],
     params_buf: CudaSlice<u8>,
     base_table_buf: CudaSlice<u8>,
     bi_table_buf: CudaSlice<u8>,
-    reject_min_buf: CudaSlice<u8>,
-    reject_max_buf: CudaSlice<u8>,
+    merged_reject_min_buf: CudaSlice<u8>,
+    merged_reject_max_buf: CudaSlice<u8>,
     debug_pubkeys_buf: CudaSlice<u8>,
     launch_cfg: LaunchConfig,
     total_threads: u64,
@@ -169,14 +217,20 @@ fn init_gpu(
         stream.alloc_zeros::<u8>(seed_byte_len).unwrap(),
     ];
 
-    let first_prefix = if shared.prefix_configs.is_empty() {
-        ""
+    // Upload packed PrefixEntry array
+    let prefixes_bytes: Vec<u8> = if shared.prefix_entries.is_empty() {
+        // Allocate a dummy entry so the pointer is valid
+        vec![0u8; mem::size_of::<PrefixEntry>()]
     } else {
-        &shared.prefix_configs[0].prefix
+        unsafe {
+            std::slice::from_raw_parts(
+                shared.prefix_entries.as_ptr() as *const u8,
+                shared.prefix_entries.len() * mem::size_of::<PrefixEntry>(),
+            )
+            .to_vec()
+        }
     };
-    let mut prefix_host = vec![0u8; shared.prefix_buf_size];
-    prefix_host[..first_prefix.len()].copy_from_slice(first_prefix.as_bytes());
-    let prefix_buf = stream.clone_htod(&prefix_host).unwrap();
+    let prefixes_buf = stream.clone_htod(&prefixes_bytes).unwrap();
     let suffix_buf = stream.clone_htod(&shared.suffix_host).unwrap();
 
     let result_bufs = [
@@ -185,17 +239,17 @@ fn init_gpu(
     ];
 
     let params = KernelParams {
-        prefix_len: shared.prefix_configs[0].prefix.len() as u32,
+        num_prefixes: shared.prefix_entries.len() as u32,
         suffix_len: suffix.len() as u32,
         attempts_per_thread,
         profile_mode: 0,
-        reject_len: shared.prefix_configs[0].reject_len,
+        merged_reject_len: shared.merged_reject_len,
     };
     let params_buf = stream.clone_htod(&params_to_bytes(&params)).unwrap();
     let base_table_buf = stream.clone_htod(&shared.precomp_bytes).unwrap();
     let bi_table_buf = stream.clone_htod(&shared.bi_bytes).unwrap();
-    let reject_min_buf = stream.clone_htod(&shared.prefix_configs[0].reject_min).unwrap();
-    let reject_max_buf = stream.clone_htod(&shared.prefix_configs[0].reject_max).unwrap();
+    let merged_reject_min_buf = stream.clone_htod(&shared.merged_reject_min).unwrap();
+    let merged_reject_max_buf = stream.clone_htod(&shared.merged_reject_max).unwrap();
     let debug_pubkeys_len = total_threads as usize * 32;
     let debug_pubkeys_buf = stream.alloc_zeros::<u8>(debug_pubkeys_len).unwrap();
 
@@ -209,14 +263,14 @@ fn init_gpu(
         stream,
         kernel,
         seed_bufs,
-        prefix_buf,
+        prefixes_buf,
         suffix_buf,
         result_bufs,
         params_buf,
         base_table_buf,
         bi_table_buf,
-        reject_min_buf,
-        reject_max_buf,
+        merged_reject_min_buf,
+        merged_reject_max_buf,
         debug_pubkeys_buf,
         launch_cfg,
         total_threads,
@@ -233,9 +287,9 @@ fn init_gpu(
 fn launch_kernel(gpu: &GpuState) {
     launch_kernel_bufs(
         &gpu.stream, &gpu.kernel,
-        &gpu.seed_bufs[0], &gpu.prefix_buf, &gpu.suffix_buf,
+        &gpu.seed_bufs[0], &gpu.prefixes_buf, &gpu.suffix_buf,
         &gpu.result_bufs[0], &gpu.params_buf, &gpu.base_table_buf,
-        &gpu.bi_table_buf, &gpu.reject_min_buf, &gpu.reject_max_buf,
+        &gpu.bi_table_buf, &gpu.merged_reject_min_buf, &gpu.merged_reject_max_buf,
         &gpu.debug_pubkeys_buf, gpu.launch_cfg,
     );
 }
@@ -243,9 +297,9 @@ fn launch_kernel(gpu: &GpuState) {
 fn launch_kernel_idx(gpu: &GpuState, seed_idx: usize, result_idx: usize) {
     launch_kernel_bufs(
         &gpu.stream, &gpu.kernel,
-        &gpu.seed_bufs[seed_idx], &gpu.prefix_buf, &gpu.suffix_buf,
+        &gpu.seed_bufs[seed_idx], &gpu.prefixes_buf, &gpu.suffix_buf,
         &gpu.result_bufs[result_idx], &gpu.params_buf, &gpu.base_table_buf,
-        &gpu.bi_table_buf, &gpu.reject_min_buf, &gpu.reject_max_buf,
+        &gpu.bi_table_buf, &gpu.merged_reject_min_buf, &gpu.merged_reject_max_buf,
         &gpu.debug_pubkeys_buf, gpu.launch_cfg,
     );
 }
@@ -254,27 +308,27 @@ fn launch_kernel_bufs(
     stream: &Arc<CudaStream>,
     kernel: &CudaFunction,
     seed_buf: &CudaSlice<u8>,
-    prefix_buf: &CudaSlice<u8>,
+    prefixes_buf: &CudaSlice<u8>,
     suffix_buf: &CudaSlice<u8>,
     result_buf: &CudaSlice<u8>,
     params_buf: &CudaSlice<u8>,
     base_table_buf: &CudaSlice<u8>,
     bi_table_buf: &CudaSlice<u8>,
-    reject_min_buf: &CudaSlice<u8>,
-    reject_max_buf: &CudaSlice<u8>,
+    merged_reject_min_buf: &CudaSlice<u8>,
+    merged_reject_max_buf: &CudaSlice<u8>,
     debug_pubkeys_buf: &CudaSlice<u8>,
     cfg: LaunchConfig,
 ) {
     let mut builder = stream.launch_builder(kernel);
     builder.arg(seed_buf);
-    builder.arg(prefix_buf);
+    builder.arg(prefixes_buf);
     builder.arg(suffix_buf);
     builder.arg(result_buf);
     builder.arg(params_buf);
     builder.arg(base_table_buf);
     builder.arg(bi_table_buf);
-    builder.arg(reject_min_buf);
-    builder.arg(reject_max_buf);
+    builder.arg(merged_reject_min_buf);
+    builder.arg(merged_reject_max_buf);
     builder.arg(debug_pubkeys_buf);
     unsafe { builder.launch(cfg) }.expect("CUDA kernel launch failed");
 }
@@ -354,11 +408,11 @@ pub fn run_gpu_search(
 
         for (idx, &mode) in stage_modes.iter().enumerate() {
             let prof_params = KernelParams {
-                prefix_len: shared.prefix_configs[0].prefix.len() as u32,
+                num_prefixes: shared.prefix_entries.len() as u32,
                 suffix_len: suffix.len() as u32,
                 attempts_per_thread,
                 profile_mode: mode,
-                reject_len: 0,
+                merged_reject_len: 0,
             };
             update_params_buf(&gpu.stream, &mut gpu.params_buf, &prof_params);
             seed_buffer(&gpu.stream, &mut gpu.seed_bufs[0], gpu.seed_byte_len);
@@ -426,11 +480,11 @@ pub fn run_gpu_search(
         );
 
         let verify_params = KernelParams {
-            prefix_len: shared.prefix_configs[0].prefix.len() as u32,
+            num_prefixes: shared.prefix_entries.len() as u32,
             suffix_len: suffix.len() as u32,
             attempts_per_thread: 1,
             profile_mode: 5,
-            reject_len: 0,
+            merged_reject_len: 0,
         };
         update_params_buf(&gpu.stream, &mut gpu.params_buf, &verify_params);
 
@@ -526,9 +580,19 @@ pub fn run_gpu_search(
     // Main search loop — one thread per GPU
     // -----------------------------------------------------------------------
 
-    let found = Arc::new(AtomicBool::new(false));
+    let all_done = Arc::new(AtomicBool::new(false));
     let total_attempts = Arc::new(AtomicU64::new(0));
     let start_time = Instant::now();
+
+    // Track which prefixes still need to be found
+    let num_prefixes = shared.prefix_configs.len();
+    let remaining = Arc::new(Mutex::new(vec![true; num_prefixes]));
+    let found_count = Arc::new(AtomicU64::new(0));
+    let multi_prefix = num_prefixes > 1;
+
+    if multi_prefix {
+        eprintln!("Multi-prefix mode: searching for all {} prefixes", num_prefixes);
+    }
 
     eprintln!("\nInitializing {} GPU(s)...", num_gpus);
 
@@ -550,17 +614,19 @@ pub fn run_gpu_search(
     let suffix_owned: String = suffix.to_string();
 
     std::thread::scope(|s| {
-        let found = &found;
+        let all_done = &all_done;
         let total_attempts = &total_attempts;
         let shared = &shared;
         let prefixes = &prefixes_owned;
         let suffix = suffix_owned.as_str();
+        let remaining = &remaining;
+        let found_count = &found_count;
 
         // Progress reporter thread
         s.spawn(|| {
             let mut prev_total: u64 = 0;
             let mut prev_time = start_time;
-            while !found.load(Ordering::Relaxed) {
+            while !all_done.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let total = total_attempts.load(Ordering::Relaxed);
                 let now = Instant::now();
@@ -575,8 +641,14 @@ pub fn run_gpu_search(
                     };
                     let expected_seconds = difficulty / avg_rate;
                     let progress_pct = (total as f64 / difficulty * 100.0).min(999.0);
+                    let found_str = if multi_prefix {
+                        format!("Found {}/{} | ", found_count.load(Ordering::Relaxed), num_prefixes)
+                    } else {
+                        String::new()
+                    };
                     eprint!(
-                        "\r{:.1}% | {:.1}M/s live | {:.1}M/s avg | {} keys | {} GPU(s) | ~{}   ",
+                        "\r{}{:.1}% | {:.1}M/s live | {:.1}M/s avg | {} keys | {} GPU(s) | ~{}   ",
+                        found_str,
                         progress_pct,
                         live_rate / 1_000_000.0,
                         avg_rate / 1_000_000.0,
@@ -593,9 +665,8 @@ pub fn run_gpu_search(
         // One worker thread per GPU
         let handles: Vec<_> = (0..num_gpus)
             .map(|gpu_id| {
-                s.spawn(move || -> Option<(String, Vec<u8>)> {
+                s.spawn(move || {
                     let mut gpu = init_gpu(gpu_id, num_blocks, shared, attempts_per_thread, suffix);
-                    let multi_prefix = shared.prefix_configs.len() > 1;
 
                     // Seed both buffers
                     for buf in &mut gpu.seed_bufs {
@@ -615,28 +686,8 @@ pub fn run_gpu_search(
                     let mut smoothed_rate: f64 = 0.0;
                     let mut warmup_rates: Vec<f64> = Vec::with_capacity(WARMUP_DISPATCHES as usize);
 
-                    let mut prefix_idx: usize = gpu_id % shared.prefix_configs.len();
                     let mut dispatch_count: u64 = 0;
                     let mut cur: usize = 0;
-
-                    // Set initial prefix for this GPU (stagger across prefixes)
-                    if multi_prefix || prefix_idx != 0 {
-                        let pc = &shared.prefix_configs[prefix_idx];
-                        let mut host = vec![0u8; shared.prefix_buf_size];
-                        host[..pc.prefix.len()].copy_from_slice(pc.prefix.as_bytes());
-                        gpu.stream.memcpy_htod(&host, &mut gpu.prefix_buf).unwrap();
-
-                        let new_params = KernelParams {
-                            prefix_len: pc.prefix.len() as u32,
-                            suffix_len: suffix.len() as u32,
-                            attempts_per_thread,
-                            profile_mode: 0,
-                            reject_len: pc.reject_len,
-                        };
-                        update_params_buf(&gpu.stream, &mut gpu.params_buf, &new_params);
-                        gpu.stream.memcpy_htod(pc.reject_min.as_slice(), &mut gpu.reject_min_buf).unwrap();
-                        gpu.stream.memcpy_htod(pc.reject_max.as_slice(), &mut gpu.reject_max_buf).unwrap();
-                    }
 
                     // Clear and submit first dispatch
                     let zeros = vec![0u8; gpu.result_byte_len];
@@ -645,8 +696,8 @@ pub fn run_gpu_search(
                     launch_kernel_idx(&gpu, 0, 0);
 
                     loop {
-                        if found.load(Ordering::Relaxed) {
-                            return None;
+                        if all_done.load(Ordering::Relaxed) {
+                            return;
                         }
 
                         gpu.stream.synchronize().unwrap();
@@ -686,26 +737,6 @@ pub fn run_gpu_search(
                             std::thread::sleep(std::time::Duration::from_nanos(sleep_nanos));
                         }
 
-                        // Cycle prefix
-                        if multi_prefix {
-                            prefix_idx = (prefix_idx + 1) % shared.prefix_configs.len();
-                            let pc = &shared.prefix_configs[prefix_idx];
-                            let mut host = vec![0u8; shared.prefix_buf_size];
-                            host[..pc.prefix.len()].copy_from_slice(pc.prefix.as_bytes());
-                            gpu.stream.memcpy_htod(&host, &mut gpu.prefix_buf).unwrap();
-
-                            let new_params = KernelParams {
-                                prefix_len: pc.prefix.len() as u32,
-                                suffix_len: suffix.len() as u32,
-                                attempts_per_thread,
-                                profile_mode: 0,
-                                reject_len: pc.reject_len,
-                            };
-                            update_params_buf(&gpu.stream, &mut gpu.params_buf, &new_params);
-                            gpu.stream.memcpy_htod(pc.reject_min.as_slice(), &mut gpu.reject_min_buf).unwrap();
-                            gpu.stream.memcpy_htod(pc.reject_max.as_slice(), &mut gpu.reject_max_buf).unwrap();
-                        }
-
                         // Submit next dispatch on OTHER buffer
                         let next = 1 - cur;
                         gpu.stream.memcpy_htod(&zeros, &mut gpu.result_bufs[next]).unwrap();
@@ -733,11 +764,51 @@ pub fn run_gpu_search(
                                     gpu_id, i, gpu_pubkey
                                 );
 
-                                match verify_and_extract(&result.seed, prefixes, suffix) {
-                                    Some(verified) => {
+                                match verify_and_identify(&result.seed, prefixes, suffix) {
+                                    Some((prefix_idx_found, pubkey_b58, keypair_bytes)) => {
+                                        let mut rem = remaining.lock().unwrap();
+                                        let already_found = !rem[prefix_idx_found];
+                                        if !already_found {
+                                            rem[prefix_idx_found] = false;
+                                        }
+                                        let still_remaining: Vec<&str> = rem.iter().enumerate()
+                                            .filter(|(_, &r)| r)
+                                            .map(|(i, _)| prefixes[i].as_str())
+                                            .collect();
+                                        let all_found = still_remaining.is_empty();
+                                        drop(rem);
+
                                         eprintln!("CPU verification: PASSED");
-                                        found.store(true, Ordering::Relaxed);
-                                        return Some(verified);
+
+                                        // Always save — even duplicates are valid vanity keypairs
+                                        save_keypair(&pubkey_b58, &keypair_bytes);
+
+                                        if already_found {
+                                            eprintln!("Bonus match for \"{}\" (already found) — saved!\n", prefixes[prefix_idx_found]);
+                                        } else {
+                                            let fc = found_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                            let total = total_attempts.load(Ordering::Relaxed);
+                                            let elapsed = start_time.elapsed();
+                                            let rate = total as f64 / elapsed.as_secs_f64();
+
+                                            println!("\nFound vanity address ({}/{})!", fc, num_prefixes);
+                                            println!("Public key: {}", pubkey_b58);
+                                            println!(
+                                                "Search stats: {} total keys in {:.1}s ({:.2}M keys/sec, {} GPUs)",
+                                                total,
+                                                elapsed.as_secs_f64(),
+                                                rate / 1_000_000.0,
+                                                num_gpus,
+                                            );
+
+                                            if all_found {
+                                                eprintln!("\nAll {} prefixes found!", num_prefixes);
+                                                all_done.store(true, Ordering::Relaxed);
+                                                return;
+                                            } else {
+                                                eprintln!("Still searching for: {:?}\n", still_remaining);
+                                            }
+                                        }
                                     }
                                     None => {
                                         eprintln!(
@@ -754,26 +825,14 @@ pub fn run_gpu_search(
             })
             .collect();
 
-        // Collect results
+        // Wait for all GPU threads to finish
         for handle in handles {
-            if let Some((pubkey_b58, keypair_bytes)) = handle.join().unwrap() {
-                let total = total_attempts.load(Ordering::Relaxed);
-                let elapsed = start_time.elapsed();
-                let rate = total as f64 / elapsed.as_secs_f64();
+            handle.join().unwrap();
+        }
 
-                eprintln!();
-                println!("Found vanity address!");
-                println!("Public key: {}", pubkey_b58);
-                println!(
-                    "Search stats: {} total keys in {:.1}s ({:.2}M keys/sec, {} GPUs)",
-                    total,
-                    elapsed.as_secs_f64(),
-                    rate / 1_000_000.0,
-                    num_gpus,
-                );
-
-                save_keypair(&pubkey_b58, &keypair_bytes);
-            }
+        if !multi_prefix && !all_done.load(Ordering::Relaxed) {
+            // Should not happen — single-prefix always sets all_done before returning
+            eprintln!("Warning: search ended without finding a match");
         }
     });
 }

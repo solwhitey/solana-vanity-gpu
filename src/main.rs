@@ -397,9 +397,13 @@ fn main() {
         std::process::exit(1);
     }
 
-    // Difficulty estimate
+    // Difficulty estimate — each key is checked against ALL prefixes, so the
+    // difficulty to find "any one" is the harmonic mean of individual difficulties.
+    // For "find all" the hardest prefix dominates, but this gives a good ETA for the next find.
     let difficulty = if prefixes.is_empty() {
         estimate_difficulty("", suffix)
+    } else if prefixes.len() == 1 {
+        estimate_difficulty(&prefixes[0], suffix)
     } else {
         let inv_sum: f64 = prefixes
             .iter()
@@ -415,12 +419,16 @@ fn main() {
     } else {
         let prefix_list: Vec<&str> = prefixes.iter().map(|s| s.as_str()).collect();
         eprintln!(
-            "Searching for any prefix in {:?} suffix=\"{}\"",
+            "Searching for all prefixes in {:?} suffix=\"{}\"",
             prefix_list, suffix
         );
+        for p in prefixes {
+            let d = estimate_difficulty(p, suffix);
+            eprintln!("  \"{}\" ~ 1 in {:.0} ({:.1} bits)", p, d, d.log2());
+        }
     }
     eprintln!(
-        "Estimated difficulty: 1 in {:.0} (~{:.1} bits)",
+        "Estimated difficulty (next match): 1 in {:.0} (~{:.1} bits)",
         difficulty,
         difficulty.log2()
     );

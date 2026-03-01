@@ -5,8 +5,6 @@
 // field arithmetic (mod p = 2^255 - 19), ported from ref10.
 // =============================================================================
 
-#include <stdint.h>
-
 // =============================================================================
 // Section 1: Type Definitions
 // =============================================================================
@@ -34,11 +32,20 @@ struct VanityResult {
 };
 
 struct KernelParams {
-    unsigned int prefix_len;
+    unsigned int num_prefixes;     // number of prefix entries (0 = prefix-less suffix-only search)
     unsigned int suffix_len;
     unsigned int attempts_per_thread;
-    unsigned int profile_mode;  // 0=full, 1=sha512 only, 2=+scalarmult, 3=+tobytes, 4=+base58
-    unsigned int reject_len;    // 0=disabled, else number of bytes for byte-range pre-filter
+    unsigned int profile_mode;     // 0=full, 1=sha512 only, 2=+scalarmult, 3=+tobytes, 4=+base58
+    unsigned int merged_reject_len; // merged byte-range pre-filter (union of all prefixes), 0=disabled
+};
+
+// Per-prefix entry packed into the prefixes buffer (36 bytes each, naturally aligned)
+struct PrefixEntry {
+    unsigned int len;              // prefix string length
+    unsigned int reject_len;       // per-prefix byte-range filter length (0=disabled)
+    unsigned char reject_min[8];   // per-prefix byte-range min
+    unsigned char reject_max[8];   // per-prefix byte-range max
+    char chars[12];                // prefix string (null-terminated, max 11 chars)
 };
 
 // =============================================================================
@@ -607,7 +614,10 @@ __device__ void ge_p3_tobytes_zinv(unsigned char *s,
 }
 
 // Montgomery's batch inversion
+// BATCH_SIZE is set via -DBATCH_SIZE=N from build.rs (default 16).
+#ifndef BATCH_SIZE
 #define BATCH_SIZE 16
+#endif
 
 __device__ void batch_fe_invert(fe *zinv, const fe *z, unsigned int n) {
     fe cumul[BATCH_SIZE];
@@ -957,14 +967,14 @@ __device__ void seed_inc(unsigned char *seed) {
 
 extern "C" __global__ void vanity_search(
     unsigned char *seeds,
-    const char *prefix,
+    const PrefixEntry *prefixes,
     const char *suffix,
     VanityResult *results,
     const KernelParams *params,
     const ge_precomp *base_table,         // 6-bit comb: 22 pos x 32 entries = 704
     const ge_precomp *bi_table,           // unused, kept for buffer slot compatibility
-    const unsigned char *reject_min,
-    const unsigned char *reject_max,
+    const unsigned char *merged_reject_min,
+    const unsigned char *merged_reject_max,
     unsigned char *debug_pubkeys)         // optional: 32 bytes per thread for verify mode
 {
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -981,10 +991,10 @@ extern "C" __global__ void vanity_search(
     unsigned char publick[32];
     char key[45];
 
-    unsigned int prefix_len = params->prefix_len;
+    unsigned int num_prefixes = params->num_prefixes;
     unsigned int suffix_len = params->suffix_len;
     unsigned int profile_mode = params->profile_mode;
-    unsigned int reject_len = params->reject_len;
+    unsigned int merged_reject_len = params->merged_reject_len;
 
     // Batch inversion state
     fe batch_X[BATCH_SIZE];
@@ -1041,19 +1051,21 @@ extern "C" __global__ void vanity_search(
                 }
             }
 
-            // Byte-range pre-filter
-            if (reject_len > 0) {
+            // Merged byte-range pre-filter (union of all prefix ranges).
+            // Rejects keys that can't possibly match ANY prefix, before the
+            // expensive Base58 encode.
+            if (merged_reject_len > 0) {
                 bool ge_min = true;
-                for (unsigned int i = 0; i < reject_len; ++i) {
-                    if (publick[i] < reject_min[i]) { ge_min = false; break; }
-                    if (publick[i] > reject_min[i]) { break; }
+                for (unsigned int i = 0; i < merged_reject_len; ++i) {
+                    if (publick[i] < merged_reject_min[i]) { ge_min = false; break; }
+                    if (publick[i] > merged_reject_min[i]) { break; }
                 }
                 if (!ge_min) continue;
 
                 bool lt_max = true;
-                for (unsigned int i = 0; i < reject_len; ++i) {
-                    if (publick[i] < reject_max[i]) { break; }
-                    if (publick[i] > reject_max[i]) { lt_max = false; break; }
+                for (unsigned int i = 0; i < merged_reject_len; ++i) {
+                    if (publick[i] < merged_reject_max[i]) { break; }
+                    if (publick[i] > merged_reject_max[i]) { lt_max = false; break; }
                 }
                 if (!lt_max) continue;
             }
@@ -1063,14 +1075,27 @@ extern "C" __global__ void vanity_search(
 
             if (profile_mode == 4) continue;
 
-            bool matched = true;
-            for (unsigned int j = 0; j < prefix_len; ++j) {
-                if (prefix[j] != key[j]) {
-                    matched = false;
-                    break;
+            // Check all prefixes against this key
+            bool matched = false;
+
+            if (num_prefixes == 0) {
+                // Suffix-only search (no prefix to check)
+                matched = true;
+            } else {
+                for (unsigned int p = 0; p < num_prefixes && !matched; ++p) {
+                    unsigned int plen = prefixes[p].len;
+                    bool pmatch = true;
+                    for (unsigned int j = 0; j < plen; ++j) {
+                        if (prefixes[p].chars[j] != key[j]) {
+                            pmatch = false;
+                            break;
+                        }
+                    }
+                    if (pmatch) matched = true;
                 }
             }
 
+            // Check suffix
             if (matched && suffix_len > 0) {
                 unsigned int keylen = 0;
                 while (keylen < 44 && key[keylen] != '\0') ++keylen;

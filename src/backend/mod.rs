@@ -37,11 +37,22 @@ pub struct VanityResult {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KernelParams {
-    pub prefix_len: u32,
+    pub num_prefixes: u32,
     pub suffix_len: u32,
     pub attempts_per_thread: u32,
     pub profile_mode: u32,
+    pub merged_reject_len: u32,
+}
+
+/// Per-prefix entry matching the CUDA PrefixEntry struct (36 bytes, naturally aligned)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PrefixEntry {
+    pub len: u32,
     pub reject_len: u32,
+    pub reject_min: [u8; 8],
+    pub reject_max: [u8; 8],
+    pub chars: [u8; 12], // null-terminated, max 11 chars
 }
 
 // ---------------------------------------------------------------------------
@@ -141,27 +152,42 @@ pub fn build_prefix_configs(
     }
 }
 
+#[allow(dead_code)] /// only used on Apple machine
 pub fn verify_and_extract(
     seed: &[u8; 32],
     prefixes: &[String],
     suffix: &str,
 ) -> Option<(String, Vec<u8>)> {
+    verify_and_identify(seed, prefixes, suffix).map(|(_, pubkey, keypair)| (pubkey, keypair))
+}
+
+/// Like verify_and_extract, but also returns the index of the matched prefix.
+pub fn verify_and_identify(
+    seed: &[u8; 32],
+    prefixes: &[String],
+    suffix: &str,
+) -> Option<(usize, String, Vec<u8>)> {
     use ed25519_dalek::SigningKey;
 
     let signing_key = SigningKey::from_bytes(seed);
     let pubkey = signing_key.verifying_key();
     let pubkey_b58 = bs58::encode(pubkey.as_bytes()).into_string();
 
-    let prefix_ok =
-        prefixes.is_empty() || prefixes.iter().any(|p| pubkey_b58.starts_with(p.as_str()));
     let suffix_ok = suffix.is_empty() || pubkey_b58.ends_with(suffix);
-
-    if prefix_ok && suffix_ok {
-        let mut keypair_bytes = Vec::with_capacity(64);
-        keypair_bytes.extend_from_slice(seed);
-        keypair_bytes.extend_from_slice(pubkey.as_bytes());
-        Some((pubkey_b58, keypair_bytes))
-    } else {
-        None
+    if !suffix_ok {
+        return None;
     }
+
+    let prefix_idx = if prefixes.is_empty() {
+        0
+    } else if let Some(idx) = prefixes.iter().position(|p| pubkey_b58.starts_with(p.as_str())) {
+        idx
+    } else {
+        return None;
+    };
+
+    let mut keypair_bytes = Vec::with_capacity(64);
+    keypair_bytes.extend_from_slice(seed);
+    keypair_bytes.extend_from_slice(pubkey.as_bytes());
+    Some((prefix_idx, pubkey_b58, keypair_bytes))
 }
