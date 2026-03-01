@@ -1,0 +1,26 @@
+[package]
+name = "solana-keygen-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "GPU-accelerated Solana vanity address generator"
+license = "MIT"
+
+[features]
+default = []
+metal = ["dep:metal-rs", "dep:objc", "dep:block"]
+cuda = ["dep:cudarc"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2"
+bs58 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+
+# Metal backend (macOS only)
+metal-rs = { package = "metal", version = "0.29", optional = true }
+objc = { version = "0.2", optional = true }
+block = { version = "0.1", optional = true }
+
+# CUDA backend (NVIDIA GPUs)
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-version-from-build-system"] }

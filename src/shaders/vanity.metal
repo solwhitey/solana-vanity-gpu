@@ -1,0 +1,1108 @@
+// =============================================================================
+// vanity.metal — Solana vanity address generator for Apple GPU (Metal)
+//
+// Ed25519 fixed-base scalar multiplication using 10-limb radix-2^25.5
+// field arithmetic (mod p = 2^255 - 19), ported from ref10.
+// =============================================================================
+
+#include <metal_stdlib>
+using namespace metal;
+
+// =============================================================================
+// Section 1: Type Definitions
+// =============================================================================
+
+// Field element: 10 signed 32-bit limbs, radix-2^25.5 (alternating 26/25 bits).
+// Limb i occupies ceil/floor bits: limb 0 = 26 bits, limb 1 = 25, limb 2 = 26, ...
+// Values are NOT necessarily reduced to [0,p); intermediate results can be negative
+// or exceed p. Final reduction happens in fe_tobytes.
+struct fe { int v[10]; };
+
+struct ge_p2    { fe X; fe Y; fe Z; };
+struct ge_p3    { fe X; fe Y; fe Z; fe T; };
+struct ge_p1p1  { fe X; fe Y; fe Z; fe T; };
+struct ge_precomp { fe yplusx; fe yminusx; fe xy2d; };
+struct ge_cached { fe YplusX; fe YminusX; fe Z; fe T2d; };
+
+// =============================================================================
+// Section 2: Result / Parameter Structs
+// =============================================================================
+
+struct VanityResult {
+    uchar seed[32];
+    char  pubkey_b58[45]; // 44 chars + null
+    uint  found;          // 1 if match found
+};
+
+struct KernelParams {
+    uint prefix_len;
+    uint suffix_len;
+    uint attempts_per_thread;
+    uint profile_mode;  // 0=full, 1=sha512 only, 2=+scalarmult, 3=+tobytes, 4=+base58
+    uint reject_len;    // 0=disabled, else number of bytes for byte-range pre-filter
+};
+
+// =============================================================================
+// Section 3: Field Arithmetic — 10-limb radix-2^25.5 (mod p = 2^255 - 19)
+// =============================================================================
+
+// fe_0: h = 0
+static void fe_0(thread fe &h) {
+    for (int i = 0; i < 10; ++i) h.v[i] = 0;
+}
+
+// fe_1: h = 1
+static void fe_1(thread fe &h) {
+    h.v[0] = 1;
+    for (int i = 1; i < 10; ++i) h.v[i] = 0;
+}
+
+// fe_copy: h = f
+static void fe_copy(thread fe &h, const thread fe &f) {
+    for (int i = 0; i < 10; ++i) h.v[i] = f.v[i];
+}
+
+// fe_add: h = f + g
+static void fe_add(thread fe &h, const thread fe &f, const thread fe &g) {
+    for (int i = 0; i < 10; ++i) h.v[i] = f.v[i] + g.v[i];
+}
+
+// fe_sub: h = f - g
+static void fe_sub(thread fe &h, const thread fe &f, const thread fe &g) {
+    for (int i = 0; i < 10; ++i) h.v[i] = f.v[i] - g.v[i];
+}
+
+// fe_neg: h = -f
+static void fe_neg(thread fe &h, const thread fe &f) {
+    for (int i = 0; i < 10; ++i) h.v[i] = -f.v[i];
+}
+
+// fe_cmov: conditional move — h = f if b != 0, else h unchanged (constant-time)
+static void fe_cmov(thread fe &h, const thread fe &f, int b) {
+    int mask = -b;
+    for (int i = 0; i < 10; ++i) {
+        h.v[i] ^= mask & (h.v[i] ^ f.v[i]);
+    }
+}
+
+// fe_mul: h = f * g (mod p)
+// Schoolbook multiplication with carry-free 64-bit accumulation.
+// Uses the identity: 2^255 ≡ 19 (mod p), so products at limbs ≥ 10 fold back.
+// The "19*" prefactor on g1_19..g9_19 handles this folding.
+static void fe_mul(thread fe &h, const thread fe &f, const thread fe &g) {
+    int f0 = f.v[0], f1 = f.v[1], f2 = f.v[2], f3 = f.v[3], f4 = f.v[4];
+    int f5 = f.v[5], f6 = f.v[6], f7 = f.v[7], f8 = f.v[8], f9 = f.v[9];
+    int g0 = g.v[0], g1 = g.v[1], g2 = g.v[2], g3 = g.v[3], g4 = g.v[4];
+    int g5 = g.v[5], g6 = g.v[6], g7 = g.v[7], g8 = g.v[8], g9 = g.v[9];
+
+    int g1_19 = 19 * g1;
+    int g2_19 = 19 * g2;
+    int g3_19 = 19 * g3;
+    int g4_19 = 19 * g4;
+    int g5_19 = 19 * g5;
+    int g6_19 = 19 * g6;
+    int g7_19 = 19 * g7;
+    int g8_19 = 19 * g8;
+    int g9_19 = 19 * g9;
+
+    // Double odd-indexed f's for cross terms (ref10 optimization)
+    int f1_2 = 2 * f1;
+    int f3_2 = 2 * f3;
+    int f5_2 = 2 * f5;
+    int f7_2 = 2 * f7;
+    int f9_2 = 2 * f9;
+
+    long h0 = (long)f0*g0     + (long)f1_2*g9_19 + (long)f2*g8_19   + (long)f3_2*g7_19 + (long)f4*g6_19   + (long)f5_2*g5_19 + (long)f6*g4_19   + (long)f7_2*g3_19 + (long)f8*g2_19   + (long)f9_2*g1_19;
+    long h1 = (long)f0*g1     + (long)f1*g0      + (long)f2*g9_19   + (long)f3*g8_19   + (long)f4*g7_19   + (long)f5*g6_19   + (long)f6*g5_19   + (long)f7*g4_19   + (long)f8*g3_19   + (long)f9*g2_19;
+    long h2 = (long)f0*g2     + (long)f1_2*g1    + (long)f2*g0      + (long)f3_2*g9_19 + (long)f4*g8_19   + (long)f5_2*g7_19 + (long)f6*g6_19   + (long)f7_2*g5_19 + (long)f8*g4_19   + (long)f9_2*g3_19;
+    long h3 = (long)f0*g3     + (long)f1*g2      + (long)f2*g1      + (long)f3*g0      + (long)f4*g9_19   + (long)f5*g8_19   + (long)f6*g7_19   + (long)f7*g6_19   + (long)f8*g5_19   + (long)f9*g4_19;
+    long h4 = (long)f0*g4     + (long)f1_2*g3    + (long)f2*g2      + (long)f3_2*g1    + (long)f4*g0      + (long)f5_2*g9_19 + (long)f6*g8_19   + (long)f7_2*g7_19 + (long)f8*g6_19   + (long)f9_2*g5_19;
+    long h5 = (long)f0*g5     + (long)f1*g4      + (long)f2*g3      + (long)f3*g2      + (long)f4*g1      + (long)f5*g0      + (long)f6*g9_19   + (long)f7*g8_19   + (long)f8*g7_19   + (long)f9*g6_19;
+    long h6 = (long)f0*g6     + (long)f1_2*g5    + (long)f2*g4      + (long)f3_2*g3    + (long)f4*g2      + (long)f5_2*g1    + (long)f6*g0      + (long)f7_2*g9_19 + (long)f8*g8_19   + (long)f9_2*g7_19;
+    long h7 = (long)f0*g7     + (long)f1*g6      + (long)f2*g5      + (long)f3*g4      + (long)f4*g3      + (long)f5*g2      + (long)f6*g1      + (long)f7*g0      + (long)f8*g9_19   + (long)f9*g8_19;
+    long h8 = (long)f0*g8     + (long)f1_2*g7    + (long)f2*g6      + (long)f3_2*g5    + (long)f4*g4      + (long)f5_2*g3    + (long)f6*g2      + (long)f7_2*g1    + (long)f8*g0      + (long)f9_2*g9_19;
+    long h9 = (long)f0*g9     + (long)f1*g8      + (long)f2*g7      + (long)f3*g6      + (long)f4*g5      + (long)f5*g4      + (long)f6*g3      + (long)f7*g2      + (long)f8*g1      + (long)f9*g0;
+
+    // Carry chain: reduce each limb to its natural width (26 or 25 bits)
+    long carry;
+    carry = (h0 + (1L << 25)) >> 26; h1 += carry; h0 -= carry << 26;
+    carry = (h4 + (1L << 25)) >> 26; h5 += carry; h4 -= carry << 26;
+    carry = (h1 + (1L << 24)) >> 25; h2 += carry; h1 -= carry << 25;
+    carry = (h5 + (1L << 24)) >> 25; h6 += carry; h5 -= carry << 25;
+    carry = (h2 + (1L << 25)) >> 26; h3 += carry; h2 -= carry << 26;
+    carry = (h6 + (1L << 25)) >> 26; h7 += carry; h6 -= carry << 26;
+    carry = (h3 + (1L << 24)) >> 25; h4 += carry; h3 -= carry << 25;
+    carry = (h7 + (1L << 24)) >> 25; h8 += carry; h7 -= carry << 25;
+    carry = (h4 + (1L << 25)) >> 26; h5 += carry; h4 -= carry << 26;
+    carry = (h8 + (1L << 25)) >> 26; h9 += carry; h8 -= carry << 26;
+    carry = (h9 + (1L << 24)) >> 25; h0 += carry * 19; h9 -= carry << 25;
+    carry = (h0 + (1L << 25)) >> 26; h1 += carry; h0 -= carry << 26;
+
+    h.v[0] = (int)h0; h.v[1] = (int)h1; h.v[2] = (int)h2; h.v[3] = (int)h3; h.v[4] = (int)h4;
+    h.v[5] = (int)h5; h.v[6] = (int)h6; h.v[7] = (int)h7; h.v[8] = (int)h8; h.v[9] = (int)h9;
+}
+
+// fe_sq: h = f^2 (mod p)
+// Exploits f[i]*f[j] == f[j]*f[i] to halve cross-product count.
+// ref10 uses pre-doubled coefficients; here we follow the same pattern.
+static void fe_sq(thread fe &h, const thread fe &f) {
+    int f0 = f.v[0], f1 = f.v[1], f2 = f.v[2], f3 = f.v[3], f4 = f.v[4];
+    int f5 = f.v[5], f6 = f.v[6], f7 = f.v[7], f8 = f.v[8], f9 = f.v[9];
+
+    int f0_2 = 2 * f0;
+    int f1_2 = 2 * f1;
+    int f2_2 = 2 * f2;
+    int f3_2 = 2 * f3;
+    int f4_2 = 2 * f4;
+    int f5_2 = 2 * f5;
+    int f6_2 = 2 * f6;
+    int f7_2 = 2 * f7;
+    int f5_38 = 38 * f5;
+    int f6_19 = 19 * f6;
+    int f7_38 = 38 * f7;
+    int f8_19 = 19 * f8;
+    int f9_38 = 38 * f9;
+
+    long h0 = (long)f0*f0     + (long)f1_2*f9_38 + (long)f2_2*f8_19 + (long)f3_2*f7_38 + (long)f4_2*f6_19 + (long)f5*f5_38;
+    long h1 = (long)f0_2*f1   + (long)f2*f9_38   + (long)f3_2*f8_19 + (long)f4*f7_38   + (long)f5_2*f6_19;
+    long h2 = (long)f0_2*f2   + (long)f1_2*f1    + (long)f3_2*f9_38 + (long)f4_2*f8_19 + (long)f5_2*f7_38 + (long)f6*f6_19;
+    long h3 = (long)f0_2*f3   + (long)f1_2*f2    + (long)f4*f9_38   + (long)f5_2*f8_19 + (long)f6*f7_38;
+    long h4 = (long)f0_2*f4   + (long)f1_2*f3_2  + (long)f2*f2      + (long)f5_2*f9_38 + (long)f6_2*f8_19 + (long)f7*f7_38;
+    long h5 = (long)f0_2*f5   + (long)f1_2*f4    + (long)f2_2*f3    + (long)f6*f9_38   + (long)f7_2*f8_19;
+    long h6 = (long)f0_2*f6   + (long)f1_2*f5_2  + (long)f2_2*f4   + (long)f3_2*f3    + (long)f7_2*f9_38 + (long)f8*f8_19;
+    long h7 = (long)f0_2*f7   + (long)f1_2*f6    + (long)f2_2*f5   + (long)f3_2*f4    + (long)f8*f9_38;
+    long h8 = (long)f0_2*f8   + (long)f1_2*f7_2  + (long)f2_2*f6   + (long)f3_2*f5_2  + (long)f4*f4      + (long)f9*f9_38;
+    long h9 = (long)f0_2*f9   + (long)f1_2*f8    + (long)f2_2*f7   + (long)f3_2*f6    + (long)f4_2*f5;
+
+    // Same carry chain as fe_mul
+    long carry;
+    carry = (h0 + (1L << 25)) >> 26; h1 += carry; h0 -= carry << 26;
+    carry = (h4 + (1L << 25)) >> 26; h5 += carry; h4 -= carry << 26;
+    carry = (h1 + (1L << 24)) >> 25; h2 += carry; h1 -= carry << 25;
+    carry = (h5 + (1L << 24)) >> 25; h6 += carry; h5 -= carry << 25;
+    carry = (h2 + (1L << 25)) >> 26; h3 += carry; h2 -= carry << 26;
+    carry = (h6 + (1L << 25)) >> 26; h7 += carry; h6 -= carry << 26;
+    carry = (h3 + (1L << 24)) >> 25; h4 += carry; h3 -= carry << 25;
+    carry = (h7 + (1L << 24)) >> 25; h8 += carry; h7 -= carry << 25;
+    carry = (h4 + (1L << 25)) >> 26; h5 += carry; h4 -= carry << 26;
+    carry = (h8 + (1L << 25)) >> 26; h9 += carry; h8 -= carry << 26;
+    carry = (h9 + (1L << 24)) >> 25; h0 += carry * 19; h9 -= carry << 25;
+    carry = (h0 + (1L << 25)) >> 26; h1 += carry; h0 -= carry << 26;
+
+    h.v[0] = (int)h0; h.v[1] = (int)h1; h.v[2] = (int)h2; h.v[3] = (int)h3; h.v[4] = (int)h4;
+    h.v[5] = (int)h5; h.v[6] = (int)h6; h.v[7] = (int)h7; h.v[8] = (int)h8; h.v[9] = (int)h9;
+}
+
+// fe_sq2: h = 2 * f^2 (mod p)
+static void fe_sq2(thread fe &h, const thread fe &f) {
+    int f0 = f.v[0], f1 = f.v[1], f2 = f.v[2], f3 = f.v[3], f4 = f.v[4];
+    int f5 = f.v[5], f6 = f.v[6], f7 = f.v[7], f8 = f.v[8], f9 = f.v[9];
+
+    int f0_2 = 2 * f0;
+    int f1_2 = 2 * f1;
+    int f2_2 = 2 * f2;
+    int f3_2 = 2 * f3;
+    int f4_2 = 2 * f4;
+    int f5_2 = 2 * f5;
+    int f6_2 = 2 * f6;
+    int f7_2 = 2 * f7;
+    int f5_38 = 38 * f5;
+    int f6_19 = 19 * f6;
+    int f7_38 = 38 * f7;
+    int f8_19 = 19 * f8;
+    int f9_38 = 38 * f9;
+
+    long h0 = (long)f0*f0     + (long)f1_2*f9_38 + (long)f2_2*f8_19 + (long)f3_2*f7_38 + (long)f4_2*f6_19 + (long)f5*f5_38;
+    long h1 = (long)f0_2*f1   + (long)f2*f9_38   + (long)f3_2*f8_19 + (long)f4*f7_38   + (long)f5_2*f6_19;
+    long h2 = (long)f0_2*f2   + (long)f1_2*f1    + (long)f3_2*f9_38 + (long)f4_2*f8_19 + (long)f5_2*f7_38 + (long)f6*f6_19;
+    long h3 = (long)f0_2*f3   + (long)f1_2*f2    + (long)f4*f9_38   + (long)f5_2*f8_19 + (long)f6*f7_38;
+    long h4 = (long)f0_2*f4   + (long)f1_2*f3_2  + (long)f2*f2      + (long)f5_2*f9_38 + (long)f6_2*f8_19 + (long)f7*f7_38;
+    long h5 = (long)f0_2*f5   + (long)f1_2*f4    + (long)f2_2*f3    + (long)f6*f9_38   + (long)f7_2*f8_19;
+    long h6 = (long)f0_2*f6   + (long)f1_2*f5_2  + (long)f2_2*f4   + (long)f3_2*f3    + (long)f7_2*f9_38 + (long)f8*f8_19;
+    long h7 = (long)f0_2*f7   + (long)f1_2*f6    + (long)f2_2*f5   + (long)f3_2*f4    + (long)f8*f9_38;
+    long h8 = (long)f0_2*f8   + (long)f1_2*f7_2  + (long)f2_2*f6   + (long)f3_2*f5_2  + (long)f4*f4      + (long)f9*f9_38;
+    long h9 = (long)f0_2*f9   + (long)f1_2*f8    + (long)f2_2*f7   + (long)f3_2*f6    + (long)f4_2*f5;
+
+    // Double all accumulators
+    h0 += h0; h1 += h1; h2 += h2; h3 += h3; h4 += h4;
+    h5 += h5; h6 += h6; h7 += h7; h8 += h8; h9 += h9;
+
+    // Same carry chain as fe_mul
+    long carry;
+    carry = (h0 + (1L << 25)) >> 26; h1 += carry; h0 -= carry << 26;
+    carry = (h4 + (1L << 25)) >> 26; h5 += carry; h4 -= carry << 26;
+    carry = (h1 + (1L << 24)) >> 25; h2 += carry; h1 -= carry << 25;
+    carry = (h5 + (1L << 24)) >> 25; h6 += carry; h5 -= carry << 25;
+    carry = (h2 + (1L << 25)) >> 26; h3 += carry; h2 -= carry << 26;
+    carry = (h6 + (1L << 25)) >> 26; h7 += carry; h6 -= carry << 26;
+    carry = (h3 + (1L << 24)) >> 25; h4 += carry; h3 -= carry << 25;
+    carry = (h7 + (1L << 24)) >> 25; h8 += carry; h7 -= carry << 25;
+    carry = (h4 + (1L << 25)) >> 26; h5 += carry; h4 -= carry << 26;
+    carry = (h8 + (1L << 25)) >> 26; h9 += carry; h8 -= carry << 26;
+    carry = (h9 + (1L << 24)) >> 25; h0 += carry * 19; h9 -= carry << 25;
+    carry = (h0 + (1L << 25)) >> 26; h1 += carry; h0 -= carry << 26;
+
+    h.v[0] = (int)h0; h.v[1] = (int)h1; h.v[2] = (int)h2; h.v[3] = (int)h3; h.v[4] = (int)h4;
+    h.v[5] = (int)h5; h.v[6] = (int)h6; h.v[7] = (int)h7; h.v[8] = (int)h8; h.v[9] = (int)h9;
+}
+
+// fe_tobytes: canonicalize and serialize field element to 32 bytes (little-endian)
+static void fe_tobytes(thread uchar *s, const thread fe &h) {
+    long hh[10];
+    for (int i = 0; i < 10; ++i) hh[i] = h.v[i];
+
+    long q = (19 * hh[9] + (1L << 24)) >> 25;
+    q = (hh[0] + q) >> 26;
+    q = (hh[1] + q) >> 25;
+    q = (hh[2] + q) >> 26;
+    q = (hh[3] + q) >> 25;
+    q = (hh[4] + q) >> 26;
+    q = (hh[5] + q) >> 25;
+    q = (hh[6] + q) >> 26;
+    q = (hh[7] + q) >> 25;
+    q = (hh[8] + q) >> 26;
+    q = (hh[9] + q) >> 25;
+
+    hh[0] += 19 * q;
+
+    long carry;
+    carry = hh[0] >> 26; hh[1] += carry; hh[0] -= carry << 26;
+    carry = hh[1] >> 25; hh[2] += carry; hh[1] -= carry << 25;
+    carry = hh[2] >> 26; hh[3] += carry; hh[2] -= carry << 26;
+    carry = hh[3] >> 25; hh[4] += carry; hh[3] -= carry << 25;
+    carry = hh[4] >> 26; hh[5] += carry; hh[4] -= carry << 26;
+    carry = hh[5] >> 25; hh[6] += carry; hh[5] -= carry << 25;
+    carry = hh[6] >> 26; hh[7] += carry; hh[6] -= carry << 26;
+    carry = hh[7] >> 25; hh[8] += carry; hh[7] -= carry << 25;
+    carry = hh[8] >> 26; hh[9] += carry; hh[8] -= carry << 26;
+    carry = hh[9] >> 25;                  hh[9] -= carry << 25;
+    // carry is now 0 after full reduction
+
+    s[0]  = (uchar)(hh[0] >> 0);
+    s[1]  = (uchar)(hh[0] >> 8);
+    s[2]  = (uchar)(hh[0] >> 16);
+    s[3]  = (uchar)((hh[0] >> 24) | (hh[1] << 2));
+    s[4]  = (uchar)(hh[1] >> 6);
+    s[5]  = (uchar)(hh[1] >> 14);
+    s[6]  = (uchar)((hh[1] >> 22) | (hh[2] << 3));
+    s[7]  = (uchar)(hh[2] >> 5);
+    s[8]  = (uchar)(hh[2] >> 13);
+    s[9]  = (uchar)((hh[2] >> 21) | (hh[3] << 5));
+    s[10] = (uchar)(hh[3] >> 3);
+    s[11] = (uchar)(hh[3] >> 11);
+    s[12] = (uchar)((hh[3] >> 19) | (hh[4] << 6));
+    s[13] = (uchar)(hh[4] >> 2);
+    s[14] = (uchar)(hh[4] >> 10);
+    s[15] = (uchar)(hh[4] >> 18);
+    s[16] = (uchar)(hh[5] >> 0);
+    s[17] = (uchar)(hh[5] >> 8);
+    s[18] = (uchar)(hh[5] >> 16);
+    s[19] = (uchar)((hh[5] >> 24) | (hh[6] << 1));
+    s[20] = (uchar)(hh[6] >> 7);
+    s[21] = (uchar)(hh[6] >> 15);
+    s[22] = (uchar)((hh[6] >> 23) | (hh[7] << 3));
+    s[23] = (uchar)(hh[7] >> 5);
+    s[24] = (uchar)(hh[7] >> 13);
+    s[25] = (uchar)((hh[7] >> 21) | (hh[8] << 4));
+    s[26] = (uchar)(hh[8] >> 4);
+    s[27] = (uchar)(hh[8] >> 12);
+    s[28] = (uchar)((hh[8] >> 20) | (hh[9] << 6));
+    s[29] = (uchar)(hh[9] >> 2);
+    s[30] = (uchar)(hh[9] >> 10);
+    s[31] = (uchar)(hh[9] >> 18);
+}
+
+// fe_frombytes: deserialize 32 bytes (little-endian) to field element
+// Ref10 bit-packing: 10 limbs of alternating 26/25 bits from 256-bit LE input.
+static void fe_frombytes(thread fe &h, const thread uchar *s) {
+    // load_4 / load_3 inline helpers
+    long h0 = (long)((uint)s[0] | ((uint)s[1] << 8) | ((uint)s[2] << 16) | ((uint)s[3] << 24));
+    long h1 = (long)((uint)s[4] | ((uint)s[5] << 8) | ((uint)s[6] << 16)) << 6;
+    long h2 = (long)((uint)s[7] | ((uint)s[8] << 8) | ((uint)s[9] << 16)) << 5;
+    long h3 = (long)((uint)s[10] | ((uint)s[11] << 8) | ((uint)s[12] << 16)) << 3;
+    long h4 = (long)((uint)s[13] | ((uint)s[14] << 8) | ((uint)s[15] << 16)) << 2;
+    long h5 = (long)((uint)s[16] | ((uint)s[17] << 8) | ((uint)s[18] << 16) | ((uint)s[19] << 24));
+    long h6 = (long)((uint)s[20] | ((uint)s[21] << 8) | ((uint)s[22] << 16)) << 7;
+    long h7 = (long)((uint)s[23] | ((uint)s[24] << 8) | ((uint)s[25] << 16)) << 5;
+    long h8 = (long)((uint)s[26] | ((uint)s[27] << 8) | ((uint)s[28] << 16)) << 4;
+    long h9 = (long)(((uint)s[29] | ((uint)s[30] << 8) | ((uint)s[31] << 16)) & 0x7FFFFF) << 2;
+
+    long carry;
+    carry = (h9 + (1L << 24)) >> 25; h0 += carry * 19; h9 -= carry << 25;
+    carry = (h1 + (1L << 24)) >> 25; h2 += carry; h1 -= carry << 25;
+    carry = (h3 + (1L << 24)) >> 25; h4 += carry; h3 -= carry << 25;
+    carry = (h5 + (1L << 24)) >> 25; h6 += carry; h5 -= carry << 25;
+    carry = (h7 + (1L << 24)) >> 25; h8 += carry; h7 -= carry << 25;
+    carry = (h0 + (1L << 25)) >> 26; h1 += carry; h0 -= carry << 26;
+    carry = (h2 + (1L << 25)) >> 26; h3 += carry; h2 -= carry << 26;
+    carry = (h4 + (1L << 25)) >> 26; h5 += carry; h4 -= carry << 26;
+    carry = (h6 + (1L << 25)) >> 26; h7 += carry; h6 -= carry << 26;
+    carry = (h8 + (1L << 25)) >> 26; h9 += carry; h8 -= carry << 26;
+
+    h.v[0] = (int)h0; h.v[1] = (int)h1; h.v[2] = (int)h2; h.v[3] = (int)h3; h.v[4] = (int)h4;
+    h.v[5] = (int)h5; h.v[6] = (int)h6; h.v[7] = (int)h7; h.v[8] = (int)h8; h.v[9] = (int)h9;
+}
+
+// fe_invert: out = z^(-1) mod p = z^(p-2) mod p
+static void fe_invert(thread fe &out, const thread fe &z) {
+    fe t0, t1, t2, t3;
+    int i;
+
+    fe_sq(t0, z);           // t0 = z^2
+    fe_sq(t1, t0);
+    fe_sq(t1, t1);          // t1 = z^8
+    fe_mul(t1, z, t1);      // t1 = z^9
+    fe_mul(t0, t0, t1);     // t0 = z^11
+    fe_sq(t2, t0);          // t2 = z^22
+    fe_mul(t1, t1, t2);     // t1 = z^(2^4 - 1)
+    fe_sq(t2, t1);
+    for (i = 1; i < 5; ++i) { fe_sq(t2, t2); }
+    fe_mul(t1, t2, t1);     // t1 = z^(2^9 - 1)
+    fe_sq(t2, t1);
+    for (i = 1; i < 10; ++i) { fe_sq(t2, t2); }
+    fe_mul(t2, t2, t1);     // t2 = z^(2^19 - 1)
+    fe_sq(t3, t2);
+    for (i = 1; i < 20; ++i) { fe_sq(t3, t3); }
+    fe_mul(t2, t3, t2);     // t2 = z^(2^39 - 1)
+    fe_sq(t2, t2);
+    for (i = 1; i < 10; ++i) { fe_sq(t2, t2); }
+    fe_mul(t1, t2, t1);     // t1 = z^(2^49 - 1)
+    fe_sq(t2, t1);
+    for (i = 1; i < 50; ++i) { fe_sq(t2, t2); }
+    fe_mul(t2, t2, t1);     // t2 = z^(2^99 - 1)
+    fe_sq(t3, t2);
+    for (i = 1; i < 100; ++i) { fe_sq(t3, t3); }
+    fe_mul(t2, t3, t2);     // t2 = z^(2^199 - 1)
+    fe_sq(t2, t2);
+    for (i = 1; i < 50; ++i) { fe_sq(t2, t2); }
+    fe_mul(t1, t2, t1);     // t1 = z^(2^249 - 1)
+    fe_sq(t1, t1);
+    for (i = 1; i < 5; ++i) { fe_sq(t1, t1); }
+    fe_mul(out, t1, t0);    // out = z^(p-2)
+}
+
+// fe_pow22523: out = z^(2^252-3)
+static void fe_pow22523(thread fe &out, const thread fe &z) {
+    fe t0, t1, t2;
+    int i;
+
+    fe_sq(t0, z);
+    fe_sq(t1, t0); fe_sq(t1, t1);
+    fe_mul(t1, z, t1);
+    fe_mul(t0, t0, t1);
+    fe_sq(t0, t0);
+    fe_mul(t0, t1, t0);
+    fe_sq(t1, t0);
+    for (i = 1; i < 5; ++i) { fe_sq(t1, t1); }
+    fe_mul(t0, t1, t0);
+    fe_sq(t1, t0);
+    for (i = 1; i < 10; ++i) { fe_sq(t1, t1); }
+    fe_mul(t1, t1, t0);
+    fe_sq(t2, t1);
+    for (i = 1; i < 20; ++i) { fe_sq(t2, t2); }
+    fe_mul(t1, t2, t1);
+    fe_sq(t1, t1);
+    for (i = 1; i < 10; ++i) { fe_sq(t1, t1); }
+    fe_mul(t0, t1, t0);
+    fe_sq(t1, t0);
+    for (i = 1; i < 50; ++i) { fe_sq(t1, t1); }
+    fe_mul(t1, t1, t0);
+    fe_sq(t2, t1);
+    for (i = 1; i < 100; ++i) { fe_sq(t2, t2); }
+    fe_mul(t1, t2, t1);
+    fe_sq(t1, t1);
+    for (i = 1; i < 50; ++i) { fe_sq(t1, t1); }
+    fe_mul(t0, t1, t0);
+    fe_sq(t0, t0); fe_sq(t0, t0);
+    fe_mul(out, t0, z);
+}
+
+// fe_isnegative: return 1 if f is odd
+static int fe_isnegative(const thread fe &f) {
+    uchar s[32];
+    fe_tobytes(s, f);
+    return s[0] & 1;
+}
+
+// fe_isnonzero: return 1 if f != 0 mod p
+static int fe_isnonzero(const thread fe &f) {
+    uchar s[32];
+    fe_tobytes(s, f);
+    uchar r = 0;
+    for (int i = 0; i < 32; ++i) r |= s[i];
+    return r != 0;
+}
+
+// =============================================================================
+// Section 4: Constants
+// =============================================================================
+
+// d = -121665/121666 mod p, stored as 10-limb
+constant fe d_const = { {
+    -10913610, 13857413, -15372611, 6949391, 114729,
+    -8787816, -6275908, -3247719, -18696448, -12055116
+} };
+
+// 2*d mod p
+constant fe d2_const = { {
+    -21827239, -5839606, -30745221, 13898782, 229458,
+    15978800, -12551817, -6495438, 29715968, 9444199
+} };
+
+// =============================================================================
+// Section 5: Group Element Operations
+// =============================================================================
+
+// ge_add: r = p + q (extended + cached -> completed)
+static void ge_add(thread ge_p1p1 &r, const thread ge_p3 &p, const thread ge_cached &q) {
+    fe t0;
+    fe_add(r.X, p.Y, p.X);
+    fe_sub(r.Y, p.Y, p.X);
+    fe_mul(r.Z, r.X, q.YplusX);
+    fe_mul(r.Y, r.Y, q.YminusX);
+    fe_mul(r.T, q.T2d, p.T);
+    fe_mul(r.X, p.Z, q.Z);
+    fe_add(t0, r.X, r.X);
+    fe_sub(r.X, r.Z, r.Y);
+    fe_add(r.Y, r.Z, r.Y);
+    fe_add(r.Z, t0, r.T);
+    fe_sub(r.T, t0, r.T);
+}
+
+// ge_sub: r = p - q
+static void ge_sub(thread ge_p1p1 &r, const thread ge_p3 &p, const thread ge_cached &q) {
+    fe t0;
+    fe_add(r.X, p.Y, p.X);
+    fe_sub(r.Y, p.Y, p.X);
+    fe_mul(r.Z, r.X, q.YminusX);
+    fe_mul(r.Y, r.Y, q.YplusX);
+    fe_mul(r.T, q.T2d, p.T);
+    fe_mul(r.X, p.Z, q.Z);
+    fe_add(t0, r.X, r.X);
+    fe_sub(r.X, r.Z, r.Y);
+    fe_add(r.Y, r.Z, r.Y);
+    fe_sub(r.Z, t0, r.T);
+    fe_add(r.T, t0, r.T);
+}
+
+// ge_madd: r = p + q (extended + precomp -> completed)
+static void ge_madd(thread ge_p1p1 &r, const thread ge_p3 &p, const thread ge_precomp &q) {
+    fe t0;
+    fe_add(r.X, p.Y, p.X);
+    fe_sub(r.Y, p.Y, p.X);
+    fe_mul(r.Z, r.X, q.yplusx);
+    fe_mul(r.Y, r.Y, q.yminusx);
+    fe_mul(r.T, q.xy2d, p.T);
+    fe_add(t0, p.Z, p.Z);
+    fe_sub(r.X, r.Z, r.Y);
+    fe_add(r.Y, r.Z, r.Y);
+    fe_add(r.Z, t0, r.T);
+    fe_sub(r.T, t0, r.T);
+}
+
+// ge_msub: r = p - q (extended - precomp -> completed)
+static void ge_msub(thread ge_p1p1 &r, const thread ge_p3 &p, const thread ge_precomp &q) {
+    fe t0;
+    fe_add(r.X, p.Y, p.X);
+    fe_sub(r.Y, p.Y, p.X);
+    fe_mul(r.Z, r.X, q.yminusx);
+    fe_mul(r.Y, r.Y, q.yplusx);
+    fe_mul(r.T, q.xy2d, p.T);
+    fe_add(t0, p.Z, p.Z);
+    fe_sub(r.X, r.Z, r.Y);
+    fe_add(r.Y, r.Z, r.Y);
+    fe_sub(r.Z, t0, r.T);
+    fe_add(r.T, t0, r.T);
+}
+
+// ge_p1p1_to_p2: completed -> projective
+static void ge_p1p1_to_p2(thread ge_p2 &r, const thread ge_p1p1 &p) {
+    fe_mul(r.X, p.X, p.T);
+    fe_mul(r.Y, p.Y, p.Z);
+    fe_mul(r.Z, p.Z, p.T);
+}
+
+// ge_p1p1_to_p3: completed -> extended
+static void ge_p1p1_to_p3(thread ge_p3 &r, const thread ge_p1p1 &p) {
+    fe_mul(r.X, p.X, p.T);
+    fe_mul(r.Y, p.Y, p.Z);
+    fe_mul(r.Z, p.Z, p.T);
+    fe_mul(r.T, p.X, p.Y);
+}
+
+// ge_p2_0: set to identity
+static void ge_p2_0(thread ge_p2 &h) {
+    fe_0(h.X);
+    fe_1(h.Y);
+    fe_1(h.Z);
+}
+
+// ge_p2_dbl: r = 2 * p
+static void ge_p2_dbl(thread ge_p1p1 &r, const thread ge_p2 &p) {
+    fe t0;
+    fe_sq(r.X, p.X);
+    fe_sq(r.Z, p.Y);
+    fe_sq2(r.T, p.Z);
+    fe_add(r.Y, p.X, p.Y);
+    fe_sq(t0, r.Y);
+    fe_add(r.Y, r.Z, r.X);
+    fe_sub(r.Z, r.Z, r.X);
+    fe_sub(r.X, t0, r.Y);
+    fe_sub(r.T, r.T, r.Z);
+}
+
+// ge_p3_0: set to identity
+static void ge_p3_0(thread ge_p3 &h) {
+    fe_0(h.X);
+    fe_1(h.Y);
+    fe_1(h.Z);
+    fe_0(h.T);
+}
+
+// ge_p3_dbl: r = 2 * p
+static void ge_p3_dbl(thread ge_p1p1 &r, const thread ge_p3 &p) {
+    ge_p2 q;
+    fe_copy(q.X, p.X);
+    fe_copy(q.Y, p.Y);
+    fe_copy(q.Z, p.Z);
+    ge_p2_dbl(r, q);
+}
+
+// ge_p3_to_cached: extended -> cached
+static void ge_p3_to_cached(thread ge_cached &r, const thread ge_p3 &p) {
+    fe_add(r.YplusX, p.Y, p.X);
+    fe_sub(r.YminusX, p.Y, p.X);
+    fe_copy(r.Z, p.Z);
+    fe d2_local;
+    for (int i = 0; i < 10; ++i) d2_local.v[i] = d2_const.v[i];
+    fe_mul(r.T2d, p.T, d2_local);
+}
+
+// ge_p3_to_p2: extended -> projective
+static void ge_p3_to_p2(thread ge_p2 &r, const thread ge_p3 &p) {
+    fe_copy(r.X, p.X);
+    fe_copy(r.Y, p.Y);
+    fe_copy(r.Z, p.Z);
+}
+
+// ge_p3_tobytes: extended -> 32 bytes
+static void ge_p3_tobytes(thread uchar *s, const thread ge_p3 &h) {
+    fe recip, x, y;
+    fe_invert(recip, h.Z);
+    fe_mul(x, h.X, recip);
+    fe_mul(y, h.Y, recip);
+    fe_tobytes(s, y);
+    s[31] ^= (uchar)(fe_isnegative(x) << 7);
+}
+
+// ge_p3_tobytes with pre-computed Z inverse (for batch inversion path)
+static void ge_p3_tobytes_zinv(thread uchar *s,
+                               const thread fe &X,
+                               const thread fe &Y,
+                               const thread fe &zinv) {
+    fe x, y;
+    fe_mul(x, X, zinv);
+    fe_mul(y, Y, zinv);
+    fe_tobytes(s, y);
+    s[31] ^= (uchar)(fe_isnegative(x) << 7);
+}
+
+// Montgomery's batch inversion
+#define BATCH_SIZE 8
+
+static void batch_fe_invert(thread fe *zinv, const thread fe *z, uint n) {
+    fe cumul[BATCH_SIZE];
+    fe_copy(cumul[0], z[0]);
+    for (uint i = 1; i < n; ++i) {
+        fe_mul(cumul[i], cumul[i - 1], z[i]);
+    }
+    fe inv;
+    fe_invert(inv, cumul[n - 1]);
+    for (uint i = n - 1; i > 0; --i) {
+        fe_mul(zinv[i], cumul[i - 1], inv);
+        fe tmp;
+        fe_mul(tmp, inv, z[i]);
+        fe_copy(inv, tmp);
+    }
+    fe_copy(zinv[0], inv);
+}
+
+// =============================================================================
+// Section 6: Table Lookup + Scalar Multiplication (6-bit comb)
+// =============================================================================
+//
+// 6-bit comb window: 255-bit scalar decomposed into 43 signed radix-64 digits.
+// Two interleaved passes (odd/even) with 6 doublings between.
+// Precomp table: 22 positions × 32 entries = 704 entries in constant memory.
+// Table layout: precomp6[pos * 32 + (|digit| - 1)], digit in {-32..32}\{0}
+// Each position corresponds to base point 2^(12*pos) * B.
+//
+// Cost: 43 point additions + 6 doublings (vs 51 + 5 with 5-bit comb)
+// Net savings: 7 point additions for 1 extra doubling → ~14% fewer EC ops
+
+// Variable-time table lookup for 6-bit comb (32 entries per position)
+static void vt_select6(thread ge_precomp &t, const constant ge_precomp *table, int pos, char b) {
+    bool bnegative = (b < 0);
+    int babs = bnegative ? -b : b;
+
+    if (babs == 0) {
+        fe_1(t.yplusx);
+        fe_1(t.yminusx);
+        fe_0(t.xy2d);
+        return;
+    }
+
+    const constant ge_precomp &entry = table[pos * 32 + (babs - 1)];
+    for (int i = 0; i < 10; ++i) t.yplusx.v[i] = entry.yplusx.v[i];
+    for (int i = 0; i < 10; ++i) t.yminusx.v[i] = entry.yminusx.v[i];
+    for (int i = 0; i < 10; ++i) t.xy2d.v[i] = entry.xy2d.v[i];
+
+    if (bnegative) {
+        fe tmp;
+        fe_copy(tmp, t.yplusx);
+        fe_copy(t.yplusx, t.yminusx);
+        fe_copy(t.yminusx, tmp);
+        fe_neg(t.xy2d, t.xy2d);
+    }
+}
+
+// ge_scalarmult_base: 6-bit comb, constant memory table
+// a = 32-byte clamped scalar (little-endian), table = 704-entry precomp6
+static void ge_scalarmult_base(thread ge_p3 &h, const thread uchar *a, const constant ge_precomp *table) {
+    // Extract 44 signed 6-bit digits from the 255-bit scalar.
+    // After clamping, bit 255 = 0, so we have ≤ 255 bits.
+    // 43 digits cover 258 bits (>255), digit 43 absorbs carry from signed conversion.
+    //
+    // Radix-64 signed digit conversion:
+    //   e[i] in range -32..32, with carry propagation.
+    char e[44];
+    {
+        // Extract 6-bit unsigned digits from the little-endian byte array
+        // Bit offset of digit i: i*6. Byte index: (i*6)/8, bit within byte: (i*6)%8.
+        for (int i = 0; i < 43; ++i) {
+            int bit_offset = i * 6;
+            int byte_idx = bit_offset >> 3;
+            int bit_idx = bit_offset & 7;
+            // Read 2 bytes starting at byte_idx to get up to 14 bits (need 6)
+            uint val = (uint)a[byte_idx];
+            if (byte_idx + 1 < 32) val |= ((uint)a[byte_idx + 1]) << 8;
+            if (byte_idx + 2 < 32) val |= ((uint)a[byte_idx + 2]) << 16;
+            e[i] = (char)((val >> bit_idx) & 0x3F);
+        }
+        e[43] = 0; // overflow digit for carry
+
+        // Convert to signed representation: each digit in -32..32
+        char carry = 0;
+        for (int i = 0; i < 43; ++i) {
+            e[i] += carry;
+            carry = (e[i] + 32) >> 6;  // carry = (e[i] + 32) / 64
+            e[i] -= carry << 6;        // e[i] now in -32..31
+        }
+        e[43] += carry; // absorb final carry (can be 0 or 1)
+    }
+
+    ge_p1p1 r;
+    ge_p2 s;
+    ge_precomp t;
+
+    ge_p3_0(h);
+
+    // Pass 1: odd-indexed digits (1, 3, 5, ..., 41) — 21 digits
+    // Digit 2k+1 corresponds to position k in the precomp table
+    for (int i = 1; i < 44; i += 2) {
+        if (e[i] != 0) {
+            vt_select6(t, table, i / 2, e[i]);
+            ge_madd(r, h, t);
+            ge_p1p1_to_p3(h, r);
+        }
+    }
+
+    // 6 doublings (multiply accumulated sum by 2^6 = 64)
+    ge_p3_dbl(r, h);
+    ge_p1p1_to_p2(s, r);
+    ge_p2_dbl(r, s);
+    ge_p1p1_to_p2(s, r);
+    ge_p2_dbl(r, s);
+    ge_p1p1_to_p2(s, r);
+    ge_p2_dbl(r, s);
+    ge_p1p1_to_p2(s, r);
+    ge_p2_dbl(r, s);
+    ge_p1p1_to_p2(s, r);
+    ge_p2_dbl(r, s);
+    ge_p1p1_to_p3(h, r);
+
+    // Pass 2: even-indexed digits (0, 2, 4, ..., 42) — 22 digits
+    // Digit 2k corresponds to position k in the precomp table
+    for (int i = 0; i < 44; i += 2) {
+        if (e[i] != 0) {
+            vt_select6(t, table, i / 2, e[i]);
+            ge_madd(r, h, t);
+            ge_p1p1_to_p3(h, r);
+        }
+    }
+}
+
+// =============================================================================
+// Section 7: SHA-512 (inlined 32-byte-input specialization)
+// =============================================================================
+
+constant ulong K_sha512[80] = {
+    0x428a2f98d728ae22UL, 0x7137449123ef65cdUL,
+    0xb5c0fbcfec4d3b2fUL, 0xe9b5dba58189dbbcUL,
+    0x3956c25bf348b538UL, 0x59f111f1b605d019UL,
+    0x923f82a4af194f9bUL, 0xab1c5ed5da6d8118UL,
+    0xd807aa98a3030242UL, 0x12835b0145706fbeUL,
+    0x243185be4ee4b28cUL, 0x550c7dc3d5ffb4e2UL,
+    0x72be5d74f27b896fUL, 0x80deb1fe3b1696b1UL,
+    0x9bdc06a725c71235UL, 0xc19bf174cf692694UL,
+    0xe49b69c19ef14ad2UL, 0xefbe4786384f25e3UL,
+    0x0fc19dc68b8cd5b5UL, 0x240ca1cc77ac9c65UL,
+    0x2de92c6f592b0275UL, 0x4a7484aa6ea6e483UL,
+    0x5cb0a9dcbd41fbd4UL, 0x76f988da831153b5UL,
+    0x983e5152ee66dfabUL, 0xa831c66d2db43210UL,
+    0xb00327c898fb213fUL, 0xbf597fc7beef0ee4UL,
+    0xc6e00bf33da88fc2UL, 0xd5a79147930aa725UL,
+    0x06ca6351e003826fUL, 0x142929670a0e6e70UL,
+    0x27b70a8546d22ffcUL, 0x2e1b21385c26c926UL,
+    0x4d2c6dfc5ac42aedUL, 0x53380d139d95b3dfUL,
+    0x650a73548baf63deUL, 0x766a0abb3c77b2a8UL,
+    0x81c2c92e47edaee6UL, 0x92722c851482353bUL,
+    0xa2bfe8a14cf10364UL, 0xa81a664bbc423001UL,
+    0xc24b8b70d0f89791UL, 0xc76c51a30654be30UL,
+    0xd192e819d6ef5218UL, 0xd69906245565a910UL,
+    0xf40e35855771202aUL, 0x106aa07032bbd1b8UL,
+    0x19a4c116b8d2d0c8UL, 0x1e376c085141ab53UL,
+    0x2748774cdf8eeb99UL, 0x34b0bcb5e19b48a8UL,
+    0x391c0cb3c5c95a63UL, 0x4ed8aa4ae3418acbUL,
+    0x5b9cca4f7763e373UL, 0x682e6ff3d6b2b8a3UL,
+    0x748f82ee5defb2fcUL, 0x78a5636f43172f60UL,
+    0x84c87814a1f0ab72UL, 0x8cc702081a6439ecUL,
+    0x90befffa23631e28UL, 0xa4506cebde82bde9UL,
+    0xbef9a3f7b2c67915UL, 0xc67178f2e372532bUL,
+    0xca273eceea26619cUL, 0xd186b8c721c0c207UL,
+    0xeada7dd6cde0eb1eUL, 0xf57d4f7fee6ed178UL,
+    0x06f067aa72176fbaUL, 0x0a637dc5a2c898a6UL,
+    0x113f9804bef90daeUL, 0x1b710b35131c471bUL,
+    0x28db77f523047d84UL, 0x32caab7b40c72493UL,
+    0x3c9ebe0a15c9bebcUL, 0x431d67c49c100d4cUL,
+    0x4cc5d4becb3e42b6UL, 0x597f299cfc657e2aUL,
+    0x5fcb6fab3ad6faecUL, 0x6c44198c4a475817UL
+};
+
+#define ROR64c(x, y) \
+    ( ((((x) & 0xFFFFFFFFFFFFFFFFUL) >> ((ulong)(y) & 63UL)) | \
+      ((x) << ((ulong)(64 - ((y) & 63UL))))) & 0xFFFFFFFFFFFFFFFFUL )
+
+#define STORE64H(x, y) \
+    { (y)[0] = (uchar)(((x)>>56)&255); (y)[1] = (uchar)(((x)>>48)&255); \
+      (y)[2] = (uchar)(((x)>>40)&255); (y)[3] = (uchar)(((x)>>32)&255); \
+      (y)[4] = (uchar)(((x)>>24)&255); (y)[5] = (uchar)(((x)>>16)&255); \
+      (y)[6] = (uchar)(((x)>>8)&255);  (y)[7] = (uchar)((x)&255); }
+
+#define LOAD64H(x, y) \
+    { x = (((ulong)((y)[0] & 255))<<56)|(((ulong)((y)[1] & 255))<<48) | \
+          (((ulong)((y)[2] & 255))<<40)|(((ulong)((y)[3] & 255))<<32) | \
+          (((ulong)((y)[4] & 255))<<24)|(((ulong)((y)[5] & 255))<<16) | \
+          (((ulong)((y)[6] & 255))<<8)|(((ulong)((y)[7] & 255))); }
+
+#define Ch(x,y,z)       (z ^ (x & (y ^ z)))
+#define Maj(x,y,z)      (((x | y) & z) | (x & y))
+#define Sigma0(x)       (ROR64c(x, 28) ^ ROR64c(x, 34) ^ ROR64c(x, 39))
+#define Sigma1(x)       (ROR64c(x, 14) ^ ROR64c(x, 18) ^ ROR64c(x, 41))
+#define Gamma0(x)       (ROR64c(x, 1) ^ ROR64c(x, 8) ^ (((x) & 0xFFFFFFFFFFFFFFFFUL) >> ((ulong)7)))
+#define Gamma1(x)       (ROR64c(x, 19) ^ ROR64c(x, 61) ^ (((x) & 0xFFFFFFFFFFFFFFFFUL) >> ((ulong)6)))
+
+static void sha512_32bytes(thread uchar *out, const thread uchar *seed) {
+    uchar buf[128];
+    for (int i = 0; i < 32; ++i) buf[i] = seed[i];
+    buf[32] = 0x80;
+    for (int i = 33; i < 120; ++i) buf[i] = 0;
+    ulong bitlen = 256;
+    STORE64H(bitlen, buf + 120);
+
+    ulong state0 = 0x6a09e667f3bcc908UL;
+    ulong state1 = 0xbb67ae8584caa73bUL;
+    ulong state2 = 0x3c6ef372fe94f82bUL;
+    ulong state3 = 0xa54ff53a5f1d36f1UL;
+    ulong state4 = 0x510e527fade682d1UL;
+    ulong state5 = 0x9b05688c2b3e6c1fUL;
+    ulong state6 = 0x1f83d9abfb41bd6bUL;
+    ulong state7 = 0x5be0cd19137e2179UL;
+
+    ulong S[8], W[80], t0, t1;
+    S[0] = state0; S[1] = state1; S[2] = state2; S[3] = state3;
+    S[4] = state4; S[5] = state5; S[6] = state6; S[7] = state7;
+
+    for (int i = 0; i < 16; i++) {
+        LOAD64H(W[i], buf + (8 * i));
+    }
+    for (int i = 16; i < 80; i++) {
+        W[i] = Gamma1(W[i - 2]) + W[i - 7] + Gamma0(W[i - 15]) + W[i - 16];
+    }
+
+    #define RND(a,b,c,d,e,f,g,hh,i) \
+        t0 = hh + Sigma1(e) + Ch(e, f, g) + K_sha512[i] + W[i]; \
+        t1 = Sigma0(a) + Maj(a, b, c); \
+        d += t0; \
+        hh = t0 + t1;
+
+    for (int i = 0; i < 80; i += 8) {
+        RND(S[0],S[1],S[2],S[3],S[4],S[5],S[6],S[7],i+0);
+        RND(S[7],S[0],S[1],S[2],S[3],S[4],S[5],S[6],i+1);
+        RND(S[6],S[7],S[0],S[1],S[2],S[3],S[4],S[5],i+2);
+        RND(S[5],S[6],S[7],S[0],S[1],S[2],S[3],S[4],i+3);
+        RND(S[4],S[5],S[6],S[7],S[0],S[1],S[2],S[3],i+4);
+        RND(S[3],S[4],S[5],S[6],S[7],S[0],S[1],S[2],i+5);
+        RND(S[2],S[3],S[4],S[5],S[6],S[7],S[0],S[1],i+6);
+        RND(S[1],S[2],S[3],S[4],S[5],S[6],S[7],S[0],i+7);
+    }
+    #undef RND
+
+    state0 += S[0]; state1 += S[1]; state2 += S[2]; state3 += S[3];
+    state4 += S[4]; state5 += S[5]; state6 += S[6]; state7 += S[7];
+
+    STORE64H(state0, out);
+    STORE64H(state1, out + 8);
+    STORE64H(state2, out + 16);
+    STORE64H(state3, out + 24);
+    STORE64H(state4, out + 32);
+    STORE64H(state5, out + 40);
+    STORE64H(state6, out + 48);
+    STORE64H(state7, out + 56);
+}
+
+#undef ROR64c
+#undef STORE64H
+#undef LOAD64H
+#undef Ch
+#undef Maj
+#undef Sigma0
+#undef Sigma1
+#undef Gamma0
+#undef Gamma1
+
+// =============================================================================
+// Section 8: Base58 Encoder
+// =============================================================================
+
+constant char b58digits_ordered[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+inline uint fast_div58(uint x) {
+    return (x * 1130u) >> 16u;
+}
+
+inline uint fast_mod58(uint x) {
+    return x - fast_div58(x) * 58u;
+}
+
+static bool b58enc(thread char *b58, thread uint *b58sz, const thread uchar *data, uint binsz) {
+    const thread uchar *bin = data;
+    uint carry;
+    uint i, j, high, zcount = 0;
+    uint size;
+
+    while (zcount < binsz && !bin[zcount])
+        ++zcount;
+
+    size = (binsz - zcount) * 138 / 100 + 1;
+
+    uchar buf[44];
+    for (i = 0; i < 44; ++i) buf[i] = 0;
+
+    for (i = zcount, high = size - 1; i < binsz; ++i, high = j) {
+        for (carry = bin[i], j = size - 1; (j > high) || carry; --j) {
+            carry += 256u * buf[j];
+            buf[j] = (uchar)fast_mod58(carry);
+            carry = fast_div58(carry);
+            if (!j) break;
+        }
+    }
+
+    for (j = 0; j < size && !buf[j]; ++j);
+
+    if (*b58sz <= zcount + size - j) {
+        *b58sz = zcount + size - j + 1;
+        return false;
+    }
+
+    if (zcount) {
+        for (i = 0; i < zcount; ++i) b58[i] = '1';
+    }
+    for (i = zcount; j < size; ++i, ++j) {
+        b58[i] = b58digits_ordered[buf[j]];
+    }
+
+    b58[i] = '\0';
+    *b58sz = i + 1;
+    return true;
+}
+
+// =============================================================================
+// Section 9: Helpers
+// =============================================================================
+
+static void seed_inc(thread uchar *seed) {
+    for (int i = 0; i < 32; ++i) {
+        if (seed[i] == 255) {
+            seed[i] = 0;
+        } else {
+            seed[i] += 1;
+            return;
+        }
+    }
+}
+
+// =============================================================================
+// Section 10: Kernel Entry Point
+// =============================================================================
+
+kernel void vanity_search(
+    device uchar *seeds                     [[buffer(0)]],
+    constant char *prefix                   [[buffer(1)]],
+    constant char *suffix                   [[buffer(2)]],
+    device VanityResult *results            [[buffer(3)]],
+    constant KernelParams &params           [[buffer(4)]],
+    constant ge_precomp *base_table         [[buffer(5)]],  // 6-bit comb: 22 pos × 32 entries = 704
+    constant ge_precomp *bi_table           [[buffer(6)]],  // unused, kept for buffer slot compatibility
+    constant uchar *reject_min              [[buffer(7)]],
+    constant uchar *reject_max              [[buffer(8)]],
+    device uchar *debug_pubkeys             [[buffer(9)]],  // optional: 32 bytes per thread for verify mode
+    uint gid                                [[thread_position_in_grid]])
+{
+    // Read seed for this thread (32 bytes)
+    uchar seed[32];
+    for (int i = 0; i < 32; ++i) {
+        seed[i] = seeds[gid * 32 + i];
+    }
+
+    results[gid].found = 0;
+
+    uchar privatek[64];
+    uchar publick[32];
+    char key[45];
+
+    uint prefix_len = params.prefix_len;
+    uint suffix_len = params.suffix_len;
+    uint profile_mode = params.profile_mode;
+    uint reject_len = params.reject_len;
+
+    // Batch inversion state
+    fe batch_X[BATCH_SIZE];
+    fe batch_Y[BATCH_SIZE];
+    fe batch_Z[BATCH_SIZE];
+    fe batch_zinv[BATCH_SIZE];
+    uchar batch_seeds[BATCH_SIZE][32];
+
+    bool found_match = false;
+    uint total_attempts = params.attempts_per_thread;
+
+    for (uint base = 0; base < total_attempts && !found_match; base += BATCH_SIZE) {
+        uint batch_count = min((uint)BATCH_SIZE, total_attempts - base);
+
+        // ---- Phase 1: SHA-512 + clamp + scalarmult ----
+        for (uint b = 0; b < batch_count; ++b) {
+            for (int i = 0; i < 32; ++i) batch_seeds[b][i] = seed[i];
+
+            sha512_32bytes(privatek, seed);
+
+            if (profile_mode == 1) { seed_inc(seed); continue; }
+
+            privatek[0]  &= 248;
+            privatek[31] &= 63;
+            privatek[31] |= 64;
+
+            ge_p3 A;
+            ge_scalarmult_base(A, privatek, base_table);
+
+            if (profile_mode == 2) { seed_inc(seed); continue; }
+
+            fe_copy(batch_X[b], A.X);
+            fe_copy(batch_Y[b], A.Y);
+            fe_copy(batch_Z[b], A.Z);
+
+            seed_inc(seed);
+        }
+
+        if (profile_mode == 1 || profile_mode == 2) continue;
+
+        // ---- Phase 2: batch invert Z ----
+        batch_fe_invert(batch_zinv, batch_Z, batch_count);
+
+        if (profile_mode == 3) continue;
+
+        // ---- Phase 3: tobytes + pre-filter + Base58 + match ----
+        for (uint b = 0; b < batch_count && !found_match; ++b) {
+            ge_p3_tobytes_zinv(publick, batch_X[b], batch_Y[b], batch_zinv[b]);
+
+            // Write first pubkey to debug buffer (verify mode: profile_mode == 5)
+            if (profile_mode == 5 && base == 0 && b == 0) {
+                for (int i = 0; i < 32; ++i) {
+                    debug_pubkeys[gid * 32 + i] = publick[i];
+                }
+            }
+
+            // Byte-range pre-filter
+            if (reject_len > 0) {
+                bool ge_min = true;
+                for (uint i = 0; i < reject_len; ++i) {
+                    if (publick[i] < reject_min[i]) { ge_min = false; break; }
+                    if (publick[i] > reject_min[i]) { break; }
+                }
+                if (!ge_min) continue;
+
+                bool lt_max = true;
+                for (uint i = 0; i < reject_len; ++i) {
+                    if (publick[i] < reject_max[i]) { break; }
+                    if (publick[i] > reject_max[i]) { lt_max = false; break; }
+                }
+                if (!lt_max) continue;
+            }
+
+            uint keysize = 45;
+            b58enc(key, &keysize, publick, 32);
+
+            if (profile_mode == 4) continue;
+
+            bool matched = true;
+            for (uint j = 0; j < prefix_len; ++j) {
+                if (prefix[j] != key[j]) {
+                    matched = false;
+                    break;
+                }
+            }
+
+            if (matched && suffix_len > 0) {
+                uint keylen = 0;
+                while (keylen < 44 && key[keylen] != '\0') ++keylen;
+
+                if (keylen < suffix_len) {
+                    matched = false;
+                } else {
+                    for (uint j = 0; j < suffix_len; ++j) {
+                        if (suffix[j] != key[keylen - suffix_len + j]) {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (matched) {
+                results[gid].found = 1;
+                for (int i = 0; i < 32; ++i) {
+                    results[gid].seed[i] = batch_seeds[b][i];
+                }
+                for (int i = 0; i < 44 && key[i] != '\0'; ++i) {
+                    results[gid].pubkey_b58[i] = key[i];
+                }
+                results[gid].pubkey_b58[44] = '\0';
+                found_match = true;
+            }
+        }
+    }
+
+    // Write advanced seed back to buffer for next dispatch
+    for (int i = 0; i < 32; ++i) {
+        seeds[gid * 32 + i] = seed[i];
+    }
+}
