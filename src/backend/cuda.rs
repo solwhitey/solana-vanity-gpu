@@ -101,14 +101,14 @@ fn prepare_shared_data(
 
     // Precomp table
     let precomp_start = Instant::now();
-    let precomp_local = fe_arith::generate_6bit_precomp_table();
+    let precomp_local = fe_arith::generate_8bit_precomp_table();
     let precomp_gpu: Vec<GePrecomp> = precomp_local
         .iter()
         .map(|p| fe_arith::to_gpu_precomp(p))
         .collect();
-    assert_eq!(precomp_gpu.len(), 704);
+    assert_eq!(precomp_gpu.len(), 2176);
     eprintln!(
-        "6-bit precomp table generated: {} entries ({} bytes) in {:.1}ms",
+        "8-bit precomp table generated: {} entries ({} bytes) in {:.1}ms",
         precomp_gpu.len(),
         precomp_gpu.len() * mem::size_of::<GePrecomp>(),
         precomp_start.elapsed().as_secs_f64() * 1000.0
@@ -626,6 +626,7 @@ pub fn run_gpu_search(
         s.spawn(|| {
             let mut prev_total: u64 = 0;
             let mut prev_time = start_time;
+            let mut live_rate: f64 = 0.0;
             while !all_done.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 let total = total_attempts.load(Ordering::Relaxed);
@@ -633,12 +634,16 @@ pub fn run_gpu_search(
                 let elapsed = start_time.elapsed().as_secs_f64();
                 if elapsed > 0.5 {
                     let avg_rate = total as f64 / elapsed;
-                    let dt = now.duration_since(prev_time).as_secs_f64();
-                    let live_rate = if dt > 0.1 {
-                        (total - prev_total) as f64 / dt
-                    } else {
-                        avg_rate
-                    };
+                    // Only update live rate when new keys have been counted;
+                    // hold the last known rate between dispatches to avoid 0.0M/s flicker
+                    if total > prev_total {
+                        let dt = now.duration_since(prev_time).as_secs_f64();
+                        if dt > 0.1 {
+                            live_rate = (total - prev_total) as f64 / dt;
+                        }
+                        prev_total = total;
+                        prev_time = now;
+                    }
                     let expected_seconds = difficulty / avg_rate;
                     let progress_pct = (total as f64 / difficulty * 100.0).min(999.0);
                     let found_str = if multi_prefix {
@@ -656,8 +661,6 @@ pub fn run_gpu_search(
                         num_gpus,
                         format_eta(expected_seconds),
                     );
-                    prev_total = total;
-                    prev_time = now;
                 }
             }
         });
@@ -737,14 +740,15 @@ pub fn run_gpu_search(
                             std::thread::sleep(std::time::Duration::from_nanos(sleep_nanos));
                         }
 
-                        // Submit next dispatch on OTHER buffer
+                        // Copy results from completed dispatch BEFORE launching next kernel
+                        // (clone_dtoh is instant here since the kernel already synced above)
+                        let host_results = gpu.stream.clone_dtoh(&gpu.result_bufs[cur]).unwrap();
+
+                        // Submit next dispatch on OTHER buffer (runs async while CPU scans results)
                         let next = 1 - cur;
                         gpu.stream.memcpy_htod(&zeros, &mut gpu.result_bufs[next]).unwrap();
                         gpu_start = Instant::now();
                         launch_kernel_idx(&gpu, next, next);
-
-                        // Check results from completed dispatch
-                        let host_results = gpu.stream.clone_dtoh(&gpu.result_bufs[cur]).unwrap();
                         let results_ptr = host_results.as_ptr() as *const VanityResult;
                         let results_slice =
                             unsafe { std::slice::from_raw_parts(results_ptr, gpu.result_count) };

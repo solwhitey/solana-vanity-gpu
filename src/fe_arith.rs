@@ -615,6 +615,52 @@ pub fn generate_6bit_precomp_table() -> Vec<GePrecomp> {
     table
 }
 
+/// Generate the 8-bit comb precomp table.
+///
+/// For 8-bit signed digits with two interleaved passes:
+/// - 256 bits / 8 = 32 digits + 1 overflow = 33 total
+/// - Split into odd (16) and even (17) subsequences
+/// - Each subsequence position has spacing of 16 bits (2^16 = 65536)
+/// - Table: precomp8[pos][k] = (k+1) * 2^(16*pos) * B, pos=0..16, k=0..127
+///
+/// Returns 2176 entries (17 positions × 128 multiples), laid out as pos*128+k.
+pub fn generate_8bit_precomp_table() -> Vec<GePrecomp> {
+    let num_positions = 17;
+    let entries_per_pos = 128;
+    let mut table = Vec::with_capacity(num_positions * entries_per_pos);
+
+    // Compute base_pos[i] = 2^(16*i) * B for i=0..16
+    let mut base_pos = Vec::with_capacity(num_positions);
+
+    let mut p = compute_base_point();
+    base_pos.push(p);
+
+    // Each next position: multiply by 2^16 (16 doublings)
+    for _ in 1..num_positions {
+        for _ in 0..16 {
+            p = ge_p3_double(&p);
+        }
+        base_pos.push(p);
+    }
+
+    // For each position, compute 1*P, 2*P, ..., 128*P and convert to precomp
+    for pos in 0..num_positions {
+        let base = base_pos[pos];
+        let mut accum = base;
+        for k in 0..entries_per_pos {
+            if k == 0 {
+                table.push(ge_p3_to_precomp(&base));
+            } else {
+                accum = ge_p3_add(&accum, &base);
+                table.push(ge_p3_to_precomp(&accum));
+            }
+        }
+    }
+
+    assert_eq!(table.len(), num_positions * entries_per_pos);
+    table
+}
+
 /// Convert our local GePrecomp to the backend::GePrecomp (same layout, just different modules)
 pub fn to_gpu_precomp(p: &GePrecomp) -> crate::backend::GePrecomp {
     crate::backend::GePrecomp {

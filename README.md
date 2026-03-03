@@ -14,6 +14,7 @@ The fastest GPU-accelerated Solana vanity address generator. Supports **CUDA** (
 | CUDA (RTX 5090) | 174M | 1795M (10 GPUs) |
 | CUDA (RTX 4090) | 145M | 1160M (8 GPUs) |
 | CUDA (H100 80GB) | 114M | 910M (8 GPUs) |
+| CUDA (RTX 3090) | 58M | — |
 | CUDA (A100 80GB) | 57.5M | — |
 | Metal (M3 Max) | 15-17M | — |
 | CUDA (Jetson Orin NX) | 3.6M | — |

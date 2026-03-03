@@ -444,13 +444,13 @@ __device__ int fe_isnonzero(const fe &f) {
 // =============================================================================
 
 // d = -121665/121666 mod p, stored as 10-limb
-__device__ const fe d_const = { {
+__constant__ fe d_const = { {
     -10913610, 13857413, -15372611, 6949391, 114729,
     -8787816, -6275908, -3247719, -18696448, -12055116
 } };
 
 // 2*d mod p
-__device__ const fe d2_const = { {
+__constant__ fe d2_const = { {
     -21827239, -5839606, -30745221, 13898782, 229458,
     15978800, -12551817, -6495438, 29715968, 9444199
 } };
@@ -637,20 +637,20 @@ __device__ void batch_fe_invert(fe *zinv, const fe *z, unsigned int n) {
 }
 
 // =============================================================================
-// Section 6: Table Lookup + Scalar Multiplication (6-bit comb)
+// Section 6: Table Lookup + Scalar Multiplication (8-bit comb)
 // =============================================================================
 //
-// 6-bit comb window: 255-bit scalar decomposed into 43 signed radix-64 digits.
-// Two interleaved passes (odd/even) with 6 doublings between.
-// Precomp table: 22 positions x 32 entries = 704 entries in constant memory.
-// Table layout: precomp6[pos * 32 + (|digit| - 1)], digit in {-32..32}\{0}
-// Each position corresponds to base point 2^(12*pos) * B.
+// 8-bit comb window: 255-bit scalar decomposed into 32 signed radix-256 digits.
+// Two interleaved passes (odd/even) with 8 doublings between.
+// Precomp table: 17 positions x 128 entries = 2176 entries.
+// Table layout: precomp8[pos * 128 + (|digit| - 1)], digit in {-128..128}\{0}
+// Each position corresponds to base point 2^(16*pos) * B.
 //
-// Cost: 43 point additions + 6 doublings (vs 51 + 5 with 5-bit comb)
-// Net savings: 7 point additions for 1 extra doubling -> ~14% fewer EC ops
+// Cost: 33 point additions + 8 doublings (vs 43 + 6 with 6-bit comb)
+// Net savings: 10 fewer additions for 2 extra doublings -> ~16% fewer EC ops
 
-// Variable-time table lookup for 6-bit comb (32 entries per position)
-__device__ void vt_select6(ge_precomp &t, const ge_precomp * __restrict__ table, int pos, signed char b) {
+// Variable-time table lookup for 8-bit comb (128 entries per position)
+__device__ void vt_select8(ge_precomp &t, const ge_precomp * __restrict__ table, int pos, short b) {
     bool bnegative = (b < 0);
     int babs = bnegative ? -(int)b : (int)b;
 
@@ -661,7 +661,7 @@ __device__ void vt_select6(ge_precomp &t, const ge_precomp * __restrict__ table,
         return;
     }
 
-    const ge_precomp &entry = table[pos * 32 + (babs - 1)];
+    const ge_precomp &entry = table[pos * 128 + (babs - 1)];
     for (int i = 0; i < 10; ++i) t.yplusx.v[i] = entry.yplusx.v[i];
     for (int i = 0; i < 10; ++i) t.yminusx.v[i] = entry.yminusx.v[i];
     for (int i = 0; i < 10; ++i) t.xy2d.v[i] = entry.xy2d.v[i];
@@ -675,39 +675,30 @@ __device__ void vt_select6(ge_precomp &t, const ge_precomp * __restrict__ table,
     }
 }
 
-// ge_scalarmult_base: 6-bit comb, constant memory table
-// a = 32-byte clamped scalar (little-endian), table = 704-entry precomp6
+// ge_scalarmult_base: 8-bit comb, precomp table
+// a = 32-byte clamped scalar (little-endian), table = 2176-entry precomp8
 __device__ void ge_scalarmult_base(ge_p3 &h, const unsigned char *a, const ge_precomp * __restrict__ table) {
-    // Extract 44 signed 6-bit digits from the 255-bit scalar.
-    // After clamping, bit 255 = 0, so we have <= 255 bits.
-    // 43 digits cover 258 bits (>255), digit 43 absorbs carry from signed conversion.
+    // Extract 33 signed 8-bit digits from the 255-bit scalar.
+    // Each digit is exactly one byte of the scalar (trivial extraction).
+    // Digit 32 absorbs carry from signed conversion (always 0 or 1).
     //
-    // Radix-64 signed digit conversion:
-    //   e[i] in range -32..32, with carry propagation.
-    signed char e[44];
+    // Radix-256 signed digit conversion:
+    //   e[i] in range -128..127, with carry propagation.
+    short e[33];
     {
-        // Extract 6-bit unsigned digits from the little-endian byte array
-        // Bit offset of digit i: i*6. Byte index: (i*6)/8, bit within byte: (i*6)%8.
-        for (int i = 0; i < 43; ++i) {
-            int bit_offset = i * 6;
-            int byte_idx = bit_offset >> 3;
-            int bit_idx = bit_offset & 7;
-            // Read 2 bytes starting at byte_idx to get up to 14 bits (need 6)
-            unsigned int val = (unsigned int)a[byte_idx];
-            if (byte_idx + 1 < 32) val |= ((unsigned int)a[byte_idx + 1]) << 8;
-            if (byte_idx + 2 < 32) val |= ((unsigned int)a[byte_idx + 2]) << 16;
-            e[i] = (signed char)((val >> bit_idx) & 0x3F);
+        for (int i = 0; i < 32; ++i) {
+            e[i] = (short)a[i];
         }
-        e[43] = 0; // overflow digit for carry
+        e[32] = 0;
 
-        // Convert to signed representation: each digit in -32..32
-        signed char carry = 0;
-        for (int i = 0; i < 43; ++i) {
+        // Convert to signed representation: each digit in -128..127
+        short carry = 0;
+        for (int i = 0; i < 32; ++i) {
             e[i] += carry;
-            carry = (e[i] + 32) >> 6;  // carry = (e[i] + 32) / 64
-            e[i] -= carry << 6;        // e[i] now in -32..31
+            carry = (short)((e[i] + 128) >> 8);
+            e[i] -= carry << 8;
         }
-        e[43] += carry; // absorb final carry (can be 0 or 1)
+        e[32] += carry;
     }
 
     ge_p1p1 r;
@@ -716,18 +707,22 @@ __device__ void ge_scalarmult_base(ge_p3 &h, const unsigned char *a, const ge_pr
 
     ge_p3_0(h);
 
-    // Pass 1: odd-indexed digits (1, 3, 5, ..., 41) -- 21 digits
+    // Pass 1: odd-indexed digits (1, 3, 5, ..., 31) -- 16 digits
     // Digit 2k+1 corresponds to position k in the precomp table
-    for (int i = 1; i < 44; i += 2) {
+    for (int i = 1; i < 33; i += 2) {
         if (e[i] != 0) {
-            vt_select6(t, table, i / 2, e[i]);
+            vt_select8(t, table, i / 2, e[i]);
             ge_madd(r, h, t);
             ge_p1p1_to_p3(h, r);
         }
     }
 
-    // 6 doublings (multiply accumulated sum by 2^6 = 64)
+    // 8 doublings (multiply accumulated sum by 2^8 = 256)
     ge_p3_dbl(r, h);
+    ge_p1p1_to_p2(s, r);
+    ge_p2_dbl(r, s);
+    ge_p1p1_to_p2(s, r);
+    ge_p2_dbl(r, s);
     ge_p1p1_to_p2(s, r);
     ge_p2_dbl(r, s);
     ge_p1p1_to_p2(s, r);
@@ -740,11 +735,11 @@ __device__ void ge_scalarmult_base(ge_p3 &h, const unsigned char *a, const ge_pr
     ge_p2_dbl(r, s);
     ge_p1p1_to_p3(h, r);
 
-    // Pass 2: even-indexed digits (0, 2, 4, ..., 42) -- 22 digits
+    // Pass 2: even-indexed digits (0, 2, 4, ..., 32) -- 17 digits
     // Digit 2k corresponds to position k in the precomp table
-    for (int i = 0; i < 44; i += 2) {
+    for (int i = 0; i < 33; i += 2) {
         if (e[i] != 0) {
-            vt_select6(t, table, i / 2, e[i]);
+            vt_select8(t, table, i / 2, e[i]);
             ge_madd(r, h, t);
             ge_p1p1_to_p3(h, r);
         }
@@ -755,7 +750,7 @@ __device__ void ge_scalarmult_base(ge_p3 &h, const unsigned char *a, const ge_pr
 // Section 7: SHA-512 (inlined 32-byte-input specialization)
 // =============================================================================
 
-__device__ const unsigned long long K_sha512[80] = {
+__constant__ unsigned long long K_sha512[80] = {
     0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL,
     0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
     0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL,
@@ -822,40 +817,45 @@ __device__ const unsigned long long K_sha512[80] = {
 #define Gamma1(x)       (ROR64c(x, 19) ^ ROR64c(x, 61) ^ (((x) & 0xFFFFFFFFFFFFFFFFULL) >> ((unsigned long long)6)))
 
 __device__ void sha512_32bytes(unsigned char *out, const unsigned char *seed) {
-    unsigned char buf[128];
-    for (int i = 0; i < 32; ++i) buf[i] = seed[i];
-    buf[32] = 0x80;
-    for (int i = 33; i < 120; ++i) buf[i] = 0;
-    unsigned long long bitlen = 256;
-    STORE64H(bitlen, buf + 120);
+    unsigned long long S[8], W[16], t0, t1;
 
-    unsigned long long state0 = 0x6a09e667f3bcc908ULL;
-    unsigned long long state1 = 0xbb67ae8584caa73bULL;
-    unsigned long long state2 = 0x3c6ef372fe94f82bULL;
-    unsigned long long state3 = 0xa54ff53a5f1d36f1ULL;
-    unsigned long long state4 = 0x510e527fade682d1ULL;
-    unsigned long long state5 = 0x9b05688c2b3e6c1fULL;
-    unsigned long long state6 = 0x1f83d9abfb41bd6bULL;
-    unsigned long long state7 = 0x5be0cd19137e2179ULL;
+    // Initialize hash state (SHA-512 IV)
+    S[0] = 0x6a09e667f3bcc908ULL;
+    S[1] = 0xbb67ae8584caa73bULL;
+    S[2] = 0x3c6ef372fe94f82bULL;
+    S[3] = 0xa54ff53a5f1d36f1ULL;
+    S[4] = 0x510e527fade682d1ULL;
+    S[5] = 0x9b05688c2b3e6c1fULL;
+    S[6] = 0x1f83d9abfb41bd6bULL;
+    S[7] = 0x5be0cd19137e2179ULL;
 
-    unsigned long long S[8], W[80], t0, t1;
-    S[0] = state0; S[1] = state1; S[2] = state2; S[3] = state3;
-    S[4] = state4; S[5] = state5; S[6] = state6; S[7] = state7;
+    // Load 32-byte seed directly into W[0..3] (big-endian).
+    // No intermediate buf[128] needed — SHA-512 padding for 32-byte input
+    // is entirely constant: 0x80 byte, zeros, and 64-bit bit-length = 256.
+    LOAD64H(W[0],  seed);
+    LOAD64H(W[1],  seed + 8);
+    LOAD64H(W[2],  seed + 16);
+    LOAD64H(W[3],  seed + 24);
+    W[4]  = 0x8000000000000000ULL;  // padding bit
+    W[5]  = 0; W[6]  = 0; W[7]  = 0; W[8]  = 0;
+    W[9]  = 0; W[10] = 0; W[11] = 0; W[12] = 0;
+    W[13] = 0; W[14] = 0;
+    W[15] = 256ULL;  // bit length of 32-byte input
 
-    for (int i = 0; i < 16; i++) {
-        LOAD64H(W[i], buf + (8 * i));
-    }
-    for (int i = 16; i < 80; i++) {
-        W[i] = Gamma1(W[i - 2]) + W[i - 7] + Gamma0(W[i - 15]) + W[i - 16];
-    }
-
+    // Round function — uses sliding window W[16] indexed by (i & 15)
     #define RND(a,b,c,d,e,f,g,hh,i) \
-        t0 = hh + Sigma1(e) + Ch(e, f, g) + K_sha512[i] + W[i]; \
+        t0 = hh + Sigma1(e) + Ch(e, f, g) + K_sha512[i] + W[(i) & 15]; \
         t1 = Sigma0(a) + Maj(a, b, c); \
         d += t0; \
         hh = t0 + t1;
 
-    for (int i = 0; i < 80; i += 8) {
+    // Message schedule expansion (in-place sliding window)
+    #define EXPAND(i) \
+        W[(i) & 15] = Gamma1(W[((i) - 2) & 15]) + W[((i) - 7) & 15] + \
+                       Gamma0(W[((i) - 15) & 15]) + W[((i) - 16) & 15];
+
+    // Rounds 0-15: W[0..15] already populated
+    for (int i = 0; i < 16; i += 8) {
         RND(S[0],S[1],S[2],S[3],S[4],S[5],S[6],S[7],i+0);
         RND(S[7],S[0],S[1],S[2],S[3],S[4],S[5],S[6],i+1);
         RND(S[6],S[7],S[0],S[1],S[2],S[3],S[4],S[5],i+2);
@@ -865,19 +865,40 @@ __device__ void sha512_32bytes(unsigned char *out, const unsigned char *seed) {
         RND(S[2],S[3],S[4],S[5],S[6],S[7],S[0],S[1],i+6);
         RND(S[1],S[2],S[3],S[4],S[5],S[6],S[7],S[0],i+7);
     }
+
+    // Rounds 16-79: expand W on the fly
+    for (int i = 16; i < 80; i += 8) {
+        EXPAND(i+0); RND(S[0],S[1],S[2],S[3],S[4],S[5],S[6],S[7],i+0);
+        EXPAND(i+1); RND(S[7],S[0],S[1],S[2],S[3],S[4],S[5],S[6],i+1);
+        EXPAND(i+2); RND(S[6],S[7],S[0],S[1],S[2],S[3],S[4],S[5],i+2);
+        EXPAND(i+3); RND(S[5],S[6],S[7],S[0],S[1],S[2],S[3],S[4],i+3);
+        EXPAND(i+4); RND(S[4],S[5],S[6],S[7],S[0],S[1],S[2],S[3],i+4);
+        EXPAND(i+5); RND(S[3],S[4],S[5],S[6],S[7],S[0],S[1],S[2],i+5);
+        EXPAND(i+6); RND(S[2],S[3],S[4],S[5],S[6],S[7],S[0],S[1],i+6);
+        EXPAND(i+7); RND(S[1],S[2],S[3],S[4],S[5],S[6],S[7],S[0],i+7);
+    }
+
     #undef RND
+    #undef EXPAND
 
-    state0 += S[0]; state1 += S[1]; state2 += S[2]; state3 += S[3];
-    state4 += S[4]; state5 += S[5]; state6 += S[6]; state7 += S[7];
+    // Add initial hash values
+    S[0] += 0x6a09e667f3bcc908ULL;
+    S[1] += 0xbb67ae8584caa73bULL;
+    S[2] += 0x3c6ef372fe94f82bULL;
+    S[3] += 0xa54ff53a5f1d36f1ULL;
+    S[4] += 0x510e527fade682d1ULL;
+    S[5] += 0x9b05688c2b3e6c1fULL;
+    S[6] += 0x1f83d9abfb41bd6bULL;
+    S[7] += 0x5be0cd19137e2179ULL;
 
-    STORE64H(state0, out);
-    STORE64H(state1, out + 8);
-    STORE64H(state2, out + 16);
-    STORE64H(state3, out + 24);
-    STORE64H(state4, out + 32);
-    STORE64H(state5, out + 40);
-    STORE64H(state6, out + 48);
-    STORE64H(state7, out + 56);
+    STORE64H(S[0], out);
+    STORE64H(S[1], out + 8);
+    STORE64H(S[2], out + 16);
+    STORE64H(S[3], out + 24);
+    STORE64H(S[4], out + 32);
+    STORE64H(S[5], out + 40);
+    STORE64H(S[6], out + 48);
+    STORE64H(S[7], out + 56);
 }
 
 #undef ROR64c
@@ -894,7 +915,7 @@ __device__ void sha512_32bytes(unsigned char *out, const unsigned char *seed) {
 // Section 8: Base58 Encoder
 // =============================================================================
 
-__device__ const char b58digits_ordered[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+__constant__ char b58digits_ordered[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 __device__ __forceinline__ unsigned int fast_div58(unsigned int x) {
     return (x * 1130u) >> 16u;
@@ -965,13 +986,13 @@ __device__ void seed_inc(unsigned char *seed) {
 // Section 10: Kernel Entry Point
 // =============================================================================
 
-extern "C" __global__ void vanity_search(
+extern "C" __global__ void __launch_bounds__(256, 2) vanity_search(
     unsigned char *seeds,
     const PrefixEntry *prefixes,
     const char *suffix,
     VanityResult *results,
     const KernelParams *params,
-    const ge_precomp *base_table,         // 6-bit comb: 22 pos x 32 entries = 704
+    const ge_precomp *base_table,         // 8-bit comb: 17 pos x 128 entries = 2176
     const ge_precomp *bi_table,           // unused, kept for buffer slot compatibility
     const unsigned char *merged_reject_min,
     const unsigned char *merged_reject_max,
